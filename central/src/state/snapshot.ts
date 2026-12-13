@@ -241,8 +241,14 @@ export function rotateLogs(root: string, manifest: Manifest | undefined, now: Da
         at = undefined;
       }
       const m = typeof at === "string" && /^\d{4}-\d{2}/.test(at) ? at.slice(0, 7) : month;
-      if (m < month) old.set(m, [...(old.get(m) ?? []), l]);
-      else keep.push(l);
+      if (m >= month) keep.push(l);
+      else {
+        // Appended in place: copying the month's lines on every line made the first save of a month quadratic in it
+        // (about 3 h for November 2026's usage log, which hung the ingest runs of 2026-12-01..04).
+        const ls = old.get(m);
+        if (ls) ls.push(l);
+        else old.set(m, [l]);
+      }
     }
     if (!old.size) continue;
     const base = rel.split("/").at(-1)!.replace(/\.jsonl$/, "");
