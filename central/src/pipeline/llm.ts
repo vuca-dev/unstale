@@ -198,10 +198,35 @@ export function extractModel(env: NodeJS.ProcessEnv = process.env): ExtractModel
   return { provider, model: spec.slice(i + 1), effort: env.UNSTALE_EXTRACT_EFFORT ?? "low", tier: env.UNSTALE_EXTRACT_SERVICE_TIER ?? (provider === "vercel" ? "flex" : "default") };
 }
 
-export const llmStats = { calls: 0, cached: 0, failed: 0, truncated: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, dollars: 0 };
+/** `refused`: calls not made because the provider is refusing the account (`refusal`); each is also `failed`. */
+export const llmStats = { calls: 0, cached: 0, failed: 0, truncated: 0, refused: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, dollars: 0 };
 
 const MAX_TOKENS = 16_000;
 const chatLimit = new Limiter(5);
+
+// An account refusal (401: the key; 402: the account's credit) answers every request alike, so after REFUSALS in a
+// row the provider is not called for REFUSAL_PAUSE_MS: those calls fail at once, as the refused ones would have. Then
+// one call probes it; a success clears the count, another refusal pauses again. A 403 can be one request's (a policy
+// refusal), so it is not counted. The gateway answered 402 to every call from 2026-11-19 (1,284 in one 1.5 h ingest
+// run on 2026-12-13); none of them is billed, so this saves requests and log lines, not dollars.
+const REFUSALS = 3;
+const REFUSAL_PAUSE_MS = 10 * 60 * 1000;
+export const refusal = { consecutive: 0, until: 0, last: "" };
+
+/** Whether the provider is being skipped for account refusals now. */
+export const providerRefused = (now = Date.now()): boolean => refusal.until > now;
+
+function noteRefusal(e: unknown, provider: string): void {
+  if (!(e instanceof HttpError) || (e.status !== 401 && e.status !== 402)) return;
+  refusal.last = e.message.slice(0, 120);
+  if (++refusal.consecutive < REFUSALS) return;
+  const first = refusal.until === 0;
+  refusal.until = Date.now() + REFUSAL_PAUSE_MS;
+  if (first) {
+    console.error(`\n*** ${provider} refused ${refusal.consecutive} calls in a row (${refusal.last}); not called for ${REFUSAL_PAUSE_MS / 60000} min at a time until it answers ***\n`);
+    logUsage({ event: `${provider}-refused`, reason: refusal.last });
+  }
+}
 
 /** Runs an extraction or label prompt on the configured model; the parsed answer, or undefined after three failed attempts. */
 /** `responseFormat` is a chat-completions `response_format`. */
@@ -270,6 +295,11 @@ export async function extractLlm<T>(
   const backoffMs = o.backoffMs ?? 2000;
   return chatLimit.run(async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
+      // Checked inside the limiter, so calls queued behind the ones that tripped it are skipped too.
+      if (providerRefused()) {
+        llmStats.refused++;
+        break;
+      }
       let r: Answer;
       try {
         const post = (b: ChatBody) => postChat(p, b, { apiKey: keyFromEnvFile(p.keyFile, p.keyVar), backoffMs, timeoutMs: 10 * 60 * 1000, retries: 4, ...(o.fetch ? { fetch: o.fetch } : {}) });
@@ -285,8 +315,11 @@ export async function extractLlm<T>(
         }
       } catch (e) {
         console.error(`${p.name}/${m.model}: ${e instanceof Error ? e.message : String(e)}`);
+        noteRefusal(e, p.name);
         break;
       }
+      refusal.consecutive = 0;
+      refusal.until = 0;
       if (r.usage) {
         llmStats.calls++;
         llmStats.input_tokens += r.usage.input_tokens;
