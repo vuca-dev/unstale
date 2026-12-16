@@ -41,7 +41,9 @@ async function serve(service: CoverageService) {
 }
 
 test("environment defaults and overrides; invalid values keep the default", () => {
-  const defaults = { tokensPerPeriod: 1_000_000, period: "day", techQuarterTokens: 50_000 };
+  // No token cap unless one is set: central makes no model calls, so a budget counter restored from before the cutover
+  // holds nothing back.
+  const defaults = { period: "day", techQuarterTokens: 50_000 };
   expect(limitsFromEnv({})).toEqual({ perAddressPerHour: 250, votesPerAddressPerHour: 1000, runsPerDay: Infinity, trustProxy: 0, ...defaults });
   expect(limitsFromEnv({ UNSTALE_RATE_PER_HOUR: "3", UNSTALE_VOTES_PER_HOUR: "7", UNSTALE_RUNS_PER_DAY: "x", UNSTALE_TRUST_PROXY: "true" })).toEqual({
     perAddressPerHour: 3,
@@ -54,6 +56,7 @@ test("environment defaults and overrides; invalid values keep the default", () =
     limitsFromEnv({ UNSTALE_BUDGET_TOKENS: "500", UNSTALE_BUDGET_PERIOD: "week", UNSTALE_TECH_QUARTER_TOKENS: "10" }),
   ).toMatchObject({ tokensPerPeriod: 500, period: "week", techQuarterTokens: 10 });
   expect(limitsFromEnv({ UNSTALE_BUDGET_PERIOD: "year" }).period).toBe("day");
+  expect(new DailyBudget(limitsFromEnv({ UNSTALE_BUDGET_TOKENS: "lots" }), join(dir, "none.json")).tokensLeft()).toBe(Infinity);
 });
 
 test("a new technology per address is rate limited with Retry-After; a known one never is", async () => {
@@ -116,6 +119,17 @@ test("an unreadable budget refuses (the one limit that fails closed)", () => {
   expect(new DailyBudget({ runsPerDay: 10 }, path).takeRun()).toMatchObject({ limit: "budget" });
   expect(new DailyBudget({}, path).takeRun()).toMatchObject({ limit: "budget" }); // fails closed without a run cap too
   expect(new DailyBudget({ runsPerDay: 10 }, join(dir, "absent.json")).takeRun()).toBeUndefined();
+});
+
+test("with no token cap (the default) a counter spent before the cutover holds nothing back", () => {
+  const path = join(dir, "budget.json");
+  const now = Date.now();
+  writeFileSync(path, JSON.stringify({ day: new Date(now).toISOString().slice(0, 10), runs: 0, period: new Date(now).toISOString().slice(0, 10), tokens: 9_000_000 }));
+  const budget = new DailyBudget(limitsFromEnv({}), path);
+  expect(budget.tokensLeft(now)).toBe(Infinity);
+  expect(budget.spent(now)).toEqual([]);
+  // The same counter under the old 2.5M cap held every slice that may spend tokens.
+  expect(new DailyBudget({ tokensPerPeriod: 2_500_000 }, path).spent(now)).toMatchObject([{ limit: "tokens" }]);
 });
 
 test("the address window slides and the address table is bounded", () => {

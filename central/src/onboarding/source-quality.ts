@@ -1,4 +1,4 @@
-import { locate } from "../pipeline/extract.ts";
+import { locate } from "../pipeline/notes.ts";
 import type { ReleaseNote } from "../pipeline/fetch.ts";
 import { retract, loadStore, saveStore, type TechStore } from "../pipeline/store.ts";
 import type { Technology } from "../pipeline/technologies.ts";

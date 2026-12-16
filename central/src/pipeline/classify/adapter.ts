@@ -9,36 +9,10 @@ import { hashedPacks, type Packs } from "../packs.ts";
 import { choiceText } from "../prompts.ts";
 import { canonical, logUsage, sha256, sleep, oneLine } from "../util.ts";
 
-/** `openai-decisions` and `codex` stay known names: records labelled by them (before 16 October 2026) keep them. */
-export type ClassifierName = "jev" | "openai-decisions" | "codex" | "chat";
-
-/** A closed choice: option → description. Yes/no judgements are choices over `yes` and `no`. */
-export interface ChoiceQuestion {
-  instructions: string;
-  options: Record<string, string>;
-}
-export type Questions = Record<string, ChoiceQuestion>;
-
-export interface Answer {
-  choice: string;
-  confidence: number;
-  probabilities: Record<string, number>;
-}
-
-export interface Classification {
-  classifier: ClassifierName;
-  model: string;
-  answers: Record<string, Answer>;
-  /** False when the answers come from a text generator: its probabilities are the choice alone (1 for the chosen
-   * option, 0 for the rest), not a calibrated score, so thresholds and probability-gated guards must not trust them. */
-  calibrated?: false;
-}
-
-export interface Classifier {
-  readonly name: ClassifierName;
-  readonly model: string;
-  classify(state: Record<string, unknown>, questions: Questions): Promise<Classification>;
-}
+import { evidenceOf, type Answer, type ChoiceQuestion, type Classification, type Classifier, type ClassifierName, type Questions } from "./questions.ts";
+// The classifier types live in questions.ts (no model call there); re-exported for the evals.
+export { attributeEvidence } from "./questions.ts";
+export type { Answer, ChoiceQuestion, Classification, Classifier, ClassifierName, Questions };
 
 /** Why a classifier call did not produce an answer; any of these sends the request to the fallback. */
 export class ClassifierError extends Error {
@@ -128,11 +102,6 @@ function checkAnswer(id: string, q: ChoiceQuestion, a: unknown): Answer {
   return { choice: x.choice, confidence: x.confidence, probabilities };
 }
 
-const evidenceByState = new WeakMap<object, string>();
-/** Keep matching evidence out of serialized prompts and cache keys. */
-export function attributeEvidence(state: object, quote: string): void {
-  evidenceByState.set(state, quote);
-}
 
 /** Metadata only: never enters the prompt or cache key. Samples are stable across retries and bounded in size. */
 export function classifierAttribution(state: Record<string, unknown>, questions: Questions): Record<string, unknown> {
@@ -151,7 +120,7 @@ export function classifierAttribution(state: Record<string, unknown>, questions:
     ...(parseInt(request.slice(0, 8), 16) % 64 === 0 ? { sample: {
       subject: oneLine(String(record.subject ?? ""), 120),
       summary: oneLine(String(record.summary ?? ""), 320),
-      evidence: oneLine(String(evidenceByState.get(state) ?? record.evidence ?? ""), 320),
+      evidence: oneLine(String(evidenceOf(state) ?? record.evidence ?? ""), 320),
       release: oneLine(String(record.release ?? ""), 80),
     } } : {}),
   };

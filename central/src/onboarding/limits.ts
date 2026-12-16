@@ -26,8 +26,9 @@ export interface Limits {
   runsPerDay: number;
   /** Proxies in front of the service whose `X-Forwarded-For` entry is trusted; 0 reads the socket address. */
   trustProxy: number;
-  /** Release-note tokens (characters / 4) extracted per period, all technologies together; 0 stops extraction. */
-  tokensPerPeriod: number;
+  /** Release-note tokens (characters / 4) per period, all technologies together; 0 holds every slice that may spend
+   * them. Unset: no cap. Central makes no model calls, so nothing spends them and the ingest workflow sets none. */
+  tokensPerPeriod?: number;
   period: Period;
   /** Release-note tokens one technology may use per calendar quarter before the rest waits behind other technologies. */
   techQuarterTokens: number;
@@ -45,7 +46,8 @@ export function limitsFromEnv(env: NodeJS.ProcessEnv = process.env): Limits {
     votesPerAddressPerHour: int(env.UNSTALE_VOTES_PER_HOUR, 1000),
     runsPerDay: int(env.UNSTALE_RUNS_PER_DAY, Infinity),
     trustProxy: env.UNSTALE_TRUST_PROXY === "true" ? 1 : int(env.UNSTALE_TRUST_PROXY, 0),
-    tokensPerPeriod: int(env.UNSTALE_BUDGET_TOKENS, 1_000_000),
+    // Unset or unreadable: no cap.
+    ...(env.UNSTALE_BUDGET_TOKENS ? { tokensPerPeriod: int(env.UNSTALE_BUDGET_TOKENS, Infinity) } : {}),
     period: (["day", "week", "month"] as const).find((p) => p === env.UNSTALE_BUDGET_PERIOD) ?? "day",
     techQuarterTokens: int(env.UNSTALE_TECH_QUARTER_TOKENS, 50_000),
   };

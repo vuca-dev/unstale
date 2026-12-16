@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { DEFAULT_HTTP, HttpClient } from "../src/collector/http.ts";
 import { attribute, guideCandidate, guideMajor, markerIn } from "../src/docs/attribute.ts";
 import { findNamespaces, listSite, llmsPages, RELEASE_NOTES } from "../src/docs/listing.ts";
-import { extract, nextGate, passDue, plan, DOCS_PASS } from "../src/docs/extract.ts";
+import { markDocsProcessed, nextGate, passDue, plan, recordPlanned, DOCS_PASS } from "../src/docs/extract.ts";
 import type { Technology } from "../src/pipeline/technologies.ts";
 import { docsDir, readEvents, refresh } from "../src/docs/monitor.ts";
 import { fetchGuides } from "../src/pipeline/fetch.ts";
@@ -639,12 +639,11 @@ describe("monitor", () => {
     expect(p.held).toEqual({ unknown: 5 });
     expect(p.settled).toHaveLength(3); // created, deleted and moved: held sections only, so never diffed again
     expect((await plan("t", { context: 3, words: false })).notes[1]!.note.notes).toContain("-timeout defaults to 10 s.");
-    // The budget sees each note's measured text before any model call; a refusal stops there and the notes stay planned.
-    const seen: string[] = [];
-    const refused = await extract({ id: "t", name: "T", components: ["pkg:generic/t"] } as unknown as Technology, Infinity, undefined, (text) => (seen.push(text), false));
-    expect(refused).toMatchObject({ notes: 0, stopped: true });
-    expect(seen).toEqual([p.notes[0]!.note.notes]);
-    expect((await plan("t")).notes).toHaveLength(2);
+    // Recording the notes as change events ledgers their events: a later run does not plan or diff them again, and
+    // they are not marked processed (no record was made from them; the client reads them).
+    expect(await recordPlanned({ id: "t", name: "T", components: ["pkg:generic/t"] } as unknown as Technology)).toEqual({ notes: 2, held: 5 });
+    expect((await plan("t")).notes).toHaveLength(0);
+    expect(markDocsProcessed("t")).toBe(0);
 
     const third = await refresh(src, { http });
     expect(third.events).toEqual({});

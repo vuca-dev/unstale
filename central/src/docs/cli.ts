@@ -3,13 +3,12 @@
 //   docs refresh <technology> [--purl P] [--limit N] [--resolve]
 //                                               the daily pass: list, check, record change events
 //   docs events <technology> [--hunks]          the event log, with recomputed hunks on request
-//   docs extract <technology> [--run] [--limit N]
-//                                               extraction notes for versioned changes; a dry run unless --run
+//   docs extract <technology> [--run]           the notes for versioned changes; --run records them as change events
 import { parseArgs } from "node:util";
 import { DEFAULT_HTTP, HttpClient } from "../collector/http.ts";
 import { TECHNOLOGIES } from "../pipeline/technologies.ts";
 import { httpFetcher } from "./fetcher.ts";
-import { extract, plan } from "./extract.ts";
+import { plan, recordPlanned } from "./extract.ts";
 import { eventChanges, readEvents, refresh } from "./monitor.ts";
 import { renderChange } from "./render.ts";
 import { createResolver } from "./resolve.ts";
@@ -46,7 +45,7 @@ if (command === "resolve" && arg) {
     if (values.hunks && e.sections?.length) console.log(renderChange(e.url, e.kind, await eventChanges(e)));
   }
 } else if (command === "extract" && arg) {
-  if (values.run) console.log(JSON.stringify(await extract(arg, values.limit ? Number(values.limit) : Infinity, (s) => console.error(s))));
+  if (values.run) console.log(JSON.stringify(await recordPlanned(arg)));
   else {
     const p = await plan(arg);
     for (const n of p.notes) console.log(`--- ${n.note.url} → ${n.note.version} (${n.sections} sections)\n${n.note.notes}`);
@@ -54,6 +53,6 @@ if (command === "resolve" && arg) {
     console.log(JSON.stringify({ notes: p.notes.length, chars, held: p.held, trivial: p.trivial, skipped: p.skipped }));
   }
 } else {
-  console.error("usage: docs resolve <purl> | docs refresh <technology> [--purl P] [--limit N] [--resolve] | docs events <technology> [--hunks] | docs extract <technology> [--run] [--limit N]");
+  console.error("usage: docs resolve <purl> | docs refresh <technology> [--purl P] [--limit N] [--resolve] | docs events <technology> [--hunks] | docs extract <technology> [--run]");
   process.exitCode = 2;
 }
