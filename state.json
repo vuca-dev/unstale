@@ -1,8 +1,8 @@
 {
   "security": {
-    "sha": "3cd19dc7a9f1334662d773f21e3f6d6648cffd4f",
-    "at": "2026-11-24",
-    "pr": 278
+    "sha": "2e95d8ab19fa1c30de85a65104318bacceb18105",
+    "at": "2026-12-16",
+    "pr": 283
   },
   "performance": {
     "sha": "bc304977f6fdfc995b43dc578012a6a7228d329c",
