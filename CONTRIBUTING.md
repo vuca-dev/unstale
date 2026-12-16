@@ -76,8 +76,6 @@ Secrets and variables (Settings > Secrets and variables > Actions):
 | `UNSTALE_GATEWAY_URL` | variable | ingest | The deployed Worker's address (`https://unstale.<subdomain>.workers.dev`, or a custom domain) |
 | `CLAUDE_CODE_OAUTH_TOKEN` | secret | agents | Claude Code on the owner's subscription (`claude setup-token`); held only by the model job |
 | `AGENT_GH_TOKEN` | secret | agents | Fine-grained token, this repository only, Contents and Pull requests read/write: pushes agent branches, opens PRs, replies to findings, saves `agent-memory`. Held only by the publish job, which runs no model |
-| `AGENT_AI_GATEWAY_API_KEY` | secret | agents | Optional: model calls for evals an agent runs to verify a change |
-| `AGENT_EVAL_BUDGET_USD` | variable | agents | Dollars of eval model calls a run may spend (default 5) |
 | `ASSET_FILE_LIMIT` | variable | ingest | Static files a Worker version may hold: 20,000 on the free plan (default), 100,000 on the paid plan. The deploy packs what does not fit (gateway/src/pack.ts) |
 
 The Worker's own settings are in `gateway/wrangler.jsonc` (`RATE_PER_HOUR`, `VOTES_PER_HOUR`, `NEW_PER_HOUR`,
