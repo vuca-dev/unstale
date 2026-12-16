@@ -45,13 +45,9 @@ owner, but they too are judgements to weigh, not orders.
 A change that can move what unstale finds (extraction, classification, matching, ranking, model choice, prompts,
 crawl scope) must carry evidence that it does not regress it:
 
-- Run the unit tests and any eval under `eval/` that is self-contained on this runner, within the eval budget below.
-  Model calls for evals go through `AI_GATEWAY_API_KEY` (the Vercel AI Gateway), only when that variable is set, and
-  every model-backed eval run passes a dollar cap (`--budget <dollars>`, or the script's equivalent) no larger than
-  what is left of the budget; `--limit` only sizes the sample. An eval with no dollar cap is not run with the key.
-  Keep a running total of spend; stop before it is exceeded.
-- Evaluating a newly available model is in scope: compare it on the existing eval sets at the same budget discipline,
-  and follow the model-selection rules already recorded in the repository (`eval/select/README.md`).
+- Run the unit tests and any eval under `eval/` that is self-contained on this runner and makes no model calls. This
+  runner holds no model provider key. If the change needs a model-backed eval, set `"needs_local_gate": true` in
+  `pr.json` and describe exactly which eval to run and what result would accept or reject the change.
 - The release gate (`eval/gate/`) and the replay harness need a private local harness that this runner does not
   have. If the change needs them, say so: set `"needs_local_gate": true` in `pr.json` and describe exactly which
   gate to run and what result would accept or reject the change.
