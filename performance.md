@@ -1,6 +1,8 @@
 # performance agent log
 
 ## Revisit
+- 2026-12-16: drain event-loop stalls: 1-2 cycles per run run 1,350-2,330 s against a 900 s budget with cpu_s ~= wall_s (run 49576770456 cycle 1: 2,284 of 2,326 s), log silent 9-18 min then every pending request `aborted due to timeout` (48738412649, 49376059023, 49576770456; not 49205626707). Culprit not in the logs (victims' docs_ms/guides_ms ~320 s are the stall). Next: in-process `inspector` Profiler (sampling thread sees a blocked main thread) stopped by a timer-drift check (>30 s), logging the top self-time functions of the stall window; ROI ~35-70 min of drain per run
+- 2026-12-16: after PR #284 (manifest lifetime 7-14 d), re-count `rate_pause` on registry.npmjs.org and `sibling packages unavailable (... 429)` per run (baseline 3-10 pauses, 1,789-4,588 s/run, 2026-12-11..15)
 - 2026-11-24: once the model gateway answers again (no `HTTP 402` lines), re-sum docs/releases/advisories stage times on a healthy run before choosing a lead; this week's are outage-skewed
 - 2026-11-24: model refusals (402, 429 after retries) are swallowed by `extractLlm` (returns undefined) so slices fail as "Error" with exponential job backoff (up to 256 min); surfacing them as `HttpError` would let 429 use the rate pause and 402 skip the backoff (~2 h mean recovery per outage; contract change across extract.ts, classify/adapter.ts, advisory-apis.ts)
 - 2026-11-17: docs_ms now 2,248 s (posthog-node 194, tanstack-eslint-plugin-query 175, aws-sdk clients 115-154 each): aws-sdk clients share one docs site; check whether each refetches it
@@ -11,6 +13,12 @@
 - 2026-10-27: ingest cycles: per-cycle times are in the run log (`[hh:mm:ss] cycle N` lines): ~20 min drain + 66-140 s publish per cycle, 7 cycles a run
 
 ## Entries
+
+### 2026-12-16 · npm sibling scans read whole scopes at once -> 429 pauses of every start
+- Tried: summed npm `rate_pause` lasted_ms in runs 48738412649 (12-11) 3,643 s/10 pauses, 49205626707 4,588 s/9, 49376059023 2,510 s/8, 49576770456 1,789 s/3; matched each pause start (end - lasted_ms) to the 429 lines within 90 s before: nearly all `advisories: <tech>: sibling packages unavailable (registry.npmjs.org/@<scope>%2f<pkg>/latest: 429)` (@types via types-node/react/react-dom/lodash/jsdom, @fontsource(-variable), @expo(-google-fonts), @tanstack, @babel, @remix-run). Simulated 90 days of scans with the real `listingLifetimeMs`: 11,427-package scope every 12 h: 3,872 mean / 11,428 max per scan before; 7-14 d by URL only 559 / 2,494 (phases stay aligned); 7-14 d by URL+read time 536 / 658; every 2.5 h 1,024/11,428 -> 114/148; 2,129-package scope 722/2,130 -> 100/126. npm search `text=scope:types` is not supported (total 1, wrong package).
+- Found: a 24-30 h lifetime cannot spread a scope over 12-hour scans: the whole scope expires between scans and one scan asks for all of it at 8 in flight; npm answers 429 with Retry-After ~600 s and the drain holds every start. Model gateway still HTTP 402 (out of credit) since >= 2026-12-11 (804-962 lines/run): stage times are skewed again. Also found event-loop stalls (Revisit). Sandbox: `git -C`, sed -i, for-loops and pipes into awk/sed need approval; `cd` alone then git works; vitest needs `--reporter=default` (the Actions reporter writes a read-only step summary).
+- Chosen: `/latest` manifests live 7-14 days drawn from hash(url + checked); scope lists and search pages keep 24-30 h; tests updated + a 12-hour-scan test; 678 central tests, typecheck clean; $0 model spend. PR #284
+- Outcome: npm sibling manifests ~7x fewer requests/day, largest scan burst 11,428 -> ~660 (simulated); fleet effect on rate pauses to be read from runs after merge
 
 ### 2026-12-13 · First save of a month rotated logs in quadratic time (ingest down 2026-12-01..04)
 - Tried: ingest runs 2026-12-01..04: 7 failures (46586540363 ... 47361267915), each `cycle 1 drained` then silence until the 190-min `Drain and publish` timeout; 47439885591 got through: save started 22:48:28, first `[state] compacted` 01:49:33, `rotated` usage-2026-11 + timeline-2026-11, step 188/190 min. Benchmarked `rotateLogs` with past-month lines: 10k 55 ms, 25k 663 ms, 50k 3.0 s, 100k 13.4 s before; 8/19/32/61 ms after, 1M 588 ms, 2M 1.2 s.
