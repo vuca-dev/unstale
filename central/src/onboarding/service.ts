@@ -1275,7 +1275,7 @@ export class CoverageService {
             return;
           }
           // Not a failure of the job: its turn in the queue runs the same steps and reports any error there.
-          console.error(`advisories first: ${logName(job)}: ${String(error instanceof Error ? error.message : error).slice(0, 300)}`);
+          console.error(`advisories first: ${logName(job)}: ${logError(job, error)}`);
           // The admission it reached is still a firm decision: said, as a finished pass says it.
           if (job.admitted && job.state === "queued") this.save(job, "queued", `Admitted for coverage (${job.admitted}); release history waits for a coverage worker`);
           else this.persist(job);
@@ -1495,7 +1495,7 @@ export class CoverageService {
         guides = await fetchGuides(tech, releases.notes, { http: docsHttp, checked: true });
         await withTechLock(tech.id, "onboarding", async () => void recordNotes(tech, "guides", guides));
       } catch (e) {
-        console.error(`coverage: ${logName(job)}: upgrade guides unreadable (${e instanceof Error ? e.message : e}); release notes and docs only`);
+        console.error(`coverage: ${logName(job)}: upgrade guides unreadable (${logError(job, e)}); release notes and docs only`);
       }
       for (const g of check ? [] : guides) {
         const key = `${g.keyTag}:audience-v1`;
@@ -1579,6 +1579,11 @@ export function docsCoverage(j: Pick<Job, "enumeration" | "docs_done" | "docs_to
  * technology); before, a hash prefix of its purl (that of its job and coverage files) stands for it. */
 export function logName(j: Pick<Job, "purl" | "admitted">): string {
   return j.admitted ? j.purl : `requested package ${sha256(j.purl).slice(0, 12)}`;
+}
+/** An error as a job's public log line gives it: an admitted package's message (it names public hosts and paths only);
+ * a requested one's class (`failureClass`), as its message can name the package, its repository or the hosts it led to. */
+export function logError(j: Pick<Job, "admitted">, error: unknown): string {
+  return j.admitted ? String(error instanceof Error ? error.message : error).slice(0, 300) : failureClass(error);
 }
 /** How often an admitted package's repositories are checked for an archive (a parked one is at each admission check). */
 const LIFECYCLE_MS = 7 * 86_400_000;
