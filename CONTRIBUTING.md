@@ -71,15 +71,12 @@ Secrets and variables (Settings > Secrets and variables > Actions):
 | `HOMEBREW_TAP` | variable | release | The tap repository the formula is committed to (`owner/homebrew-tap`); unset, the formula is only an artifact |
 | `HOMEBREW_TAP_TOKEN` | secret | release | Fine-grained token with Contents: write on the tap repository only |
 | `INGEST_GITHUB_TOKEN` | secret | ingest | Optional. Passed to central as `GITHUB_TOKEN`: a fine-grained token with public read-only access (5,000 requests an hour). Without it the workflow token is used, limited to 1,000 an hour per repository |
-| `JEV_API_KEY` | secret | ingest | Jev classifier |
-| `AI_GATEWAY_API_KEY` | secret | ingest | Extraction (`UNSTALE_EXTRACT_MODEL=vercel:openai/gpt-6-luna`, set in the workflow) |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | secrets | ingest, gateway-diagnostics, agents (analytics, before the model runs) | `wrangler deploy` of the gateway with the exported catalog; diagnostics also need Account Analytics: Read and Workers Tail: Read |
 | `GATEWAY_DRAIN_TOKEN` | secret | ingest, gateway-diagnostics | Reads and acknowledges the gateway's queue and reports a run's progress on the packages it pulled; the same value is the Worker's `DRAIN_TOKEN` secret |
 | `UNSTALE_GATEWAY_URL` | variable | ingest | The deployed Worker's address (`https://unstale.<subdomain>.workers.dev`, or a custom domain) |
-| `UNSTALE_BUDGET_TOKENS` | variable | ingest | Release-note tokens a day the coverage budget allows (default 2,500,000 in the workflow) |
 | `CLAUDE_CODE_OAUTH_TOKEN` | secret | agents | Claude Code on the owner's subscription (`claude setup-token`); held only by the model job |
 | `AGENT_GH_TOKEN` | secret | agents | Fine-grained token, this repository only, Contents and Pull requests read/write: pushes agent branches, opens PRs, replies to findings, saves `agent-memory`. Held only by the publish job, which runs no model |
-| `AGENT_AI_GATEWAY_API_KEY` | secret | agents | Optional, separate from `AI_GATEWAY_API_KEY`: model calls for evals an agent runs to verify a change |
+| `AGENT_AI_GATEWAY_API_KEY` | secret | agents | Optional: model calls for evals an agent runs to verify a change |
 | `AGENT_EVAL_BUDGET_USD` | variable | agents | Dollars of eval model calls a run may spend (default 5) |
 | `ASSET_FILE_LIMIT` | variable | ingest | Static files a Worker version may hold: 20,000 on the free plan (default), 100,000 on the paid plan. The deploy packs what does not fit (gateway/src/pack.ts) |
 
@@ -120,12 +117,12 @@ content-hash caches are kept in a few thousand pack files rather than one file p
 so the runner's disk holds the catalog and one cycle's work. A generation saved before packs restores, its cache files
 moved into packs; before running code from before packs on a store, `state -- caches unpack`. A run saves once a cycle;
 the newest generation of each of the newest three runs is kept with the segments it references. The state is saved
-after a failed pipeline, drain or publish too (paid model calls are kept), but a catalog is deployed only after the
+after a failed pipeline, drain or publish too, but a catalog is deployed only after the
 pipeline, the drain, the export and the verification (every index's shards present with the stated size and sha256)
 all pass, and the gateway's queue is acknowledged only after the deploy and the save of the same cycle, so a
 cancelled run loses at most its current cycle. actions/cache is not used for it: entries are evicted after 7 days without
 access and share a 10 GB limit. With no saved state the run fails unless started manually with `bootstrap`, which
-re-ingests from scratch with every model call uncached; to start from an operator's store instead:
+re-ingests from scratch; to start from an operator's store instead:
 
 ```sh
 gh release create catalog-state --draft --title "catalog state" --notes "Central store snapshots for the ingest workflow."
@@ -147,7 +144,7 @@ commits nothing; re-enable it with `gh workflow enable ingest.yml`.
 - **No per-technology code or tables.** Knowledge lives in one adapter per ecosystem (npm, PyPI, …); a new package in
   a supported ecosystem must work with no change.
 - **What cannot be checked automatically fails open.** It is shown as prose; it never hides a record.
-- **A model call is never made twice.** Central's run once per record or source. The client's run on the provider the
+- **Central makes no model calls.** It publishes change events; the client runs the model steps on the provider the
   user chose, only for releases the catalog has no records for, and every answer is cached. `unstale sync` never calls
   a model.
 - **Ranking changes are pre-registered** and measured on the replay gate (`eval/gate/`), with a held-out split that is

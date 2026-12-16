@@ -17,9 +17,8 @@
 # run that replaces another pending one (GitHub keeps one pending run per concurrency group) loses nothing.
 #
 # Crash safety: state and acknowledgement move in step, once a cycle. A cancelled run loses at most its current cycle,
-# whose requests the gateway still holds (unacknowledged) and whose jobs resume from the last saved state; model
-# calls are cached. Saved after a failed drain or publish too (writes are atomic per file, stale locks are detected
-# by pid, and the model calls a partial run paid for are kept), then the step fails.
+# whose requests the gateway still holds (unacknowledged) and whose jobs resume from the last saved state. Saved after a
+# failed drain or publish too (writes are atomic per file, stale locks are detected by pid), then the step fails.
 #
 # Single cycle, state saved but nothing acknowledged: when the run does not deploy (DEPLOY=false: export and verify
 # only). Several unacknowledged cycles would take the same requests twice.
@@ -43,10 +42,10 @@ set -euo pipefail
 [[ "$CONCURRENCY" =~ ^[1-9][0-9]?$ ]] || { echo "CONCURRENCY must be 1-99, not '$CONCURRENCY'" >&2; exit 1; }
 : "${STATE_KEEP:=3}" "${ASSET_FILE_LIMIT:=20000}" "${PIPELINE_OK:=true}" "${DEPLOY:=true}"
 
-# The drain fetches untrusted pages; it never sees the publish secrets. Publishing never sees the model keys. Neither
+# The drain fetches untrusted pages; it never sees the publish secrets. Publishing never sees the drain's tokens. Neither
 # sees GH_TOKEN (the job's token, with write access to the state release): only this script's state save uses it.
 drain_env=(env -u GH_TOKEN -u SECRET_SIGNING_KEY -u SECRET_CLOUDFLARE_API_TOKEN -u SECRET_CLOUDFLARE_ACCOUNT_ID)
-publish_env=(env -u GH_TOKEN -u SECRET_SIGNING_KEY -u SECRET_CLOUDFLARE_API_TOKEN -u SECRET_CLOUDFLARE_ACCOUNT_ID -u JEV_API_KEY -u AI_GATEWAY_API_KEY -u GITHUB_TOKEN -u UNSTALE_GATEWAY_TOKEN)
+publish_env=(env -u GH_TOKEN -u SECRET_SIGNING_KEY -u SECRET_CLOUDFLARE_API_TOKEN -u SECRET_CLOUDFLARE_ACCOUNT_ID -u GITHUB_TOKEN -u UNSTALE_GATEWAY_TOKEN)
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 

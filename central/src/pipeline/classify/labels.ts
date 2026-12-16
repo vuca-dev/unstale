@@ -7,7 +7,7 @@ import type { Incoming } from "../extract.ts";
 import { fill, labelsText, optionRecord } from "../prompts.ts";
 import { BENEFIT_P, BREAKING_P, CHOICE_CONFIDENCE, isBorderline } from "../thresholds.ts";
 import { BENEFIT_DEFS, BENEFIT_RULE, BENEFITS, BREAKING_RUBRIC, CHANGE_TYPES, SURFACES, type ChangeType, type Surface } from "../vocab.ts";
-import type { Classification, Questions } from "./adapter.ts";
+import type { Classification, Questions } from "./questions.ts";
 
 export function recordState(name: string, r: Incoming): Record<string, unknown> {
   return {

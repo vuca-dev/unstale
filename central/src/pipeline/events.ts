@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { EventLine, type EventChunk, type ShardRef } from "../schema/catalog.ts";
 import { techLocal } from "../state/client.ts";
-import { chunk, contentFree, type DocsNote } from "./extract.ts";
+import { chunk, contentFree, type DocsNote } from "./notes.ts";
 import { cachedPublishTimes, type GuideNote, type ReleaseNote } from "./fetch.ts";
 import { withTechLock } from "./lock.ts";
 import { centralDir } from "./paths.ts";

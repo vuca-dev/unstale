@@ -18,8 +18,6 @@
 #   UNSTALE_HOST            listen address; 0.0.0.0 here so the published port reaches the service
 #   UNSTALE_STORE           state + catalog root (/data)
 #   GITHUB_TOKEN            needed by coverage jobs (POST /coverage): release lists, docs resolution, admission
-#   JEV_API_KEY             classifier key for coverage jobs
-#   AI_GATEWAY_API_KEY      extraction and the classifier's fallback (gpt-6-luna through the AI gateway)
 #   UNSTALE_RATE_PER_HOUR, UNSTALE_VOTES_PER_HOUR, UNSTALE_RUNS_PER_DAY, UNSTALE_TRUST_PROXY
 #                           abuse limits (src/onboarding/limits.ts); set UNSTALE_TRUST_PROXY=1 behind one proxy.
 #                           UNSTALE_RUNS_PER_DAY=0 serves the catalog without starting any job.

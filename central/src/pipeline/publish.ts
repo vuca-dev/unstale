@@ -12,7 +12,9 @@ import { recordReplacedIndex } from "./prune.ts";
 import { highestLine, type StoredRecord, type TechStore } from "./store.ts";
 import { canonical, compareVersions, sha256, writeAtomic } from "./util.ts";
 
-export const MIN_CLIENT = "0.1.0";
+/** The oldest client the catalog serves: 0.3.0 is the first that runs the model steps itself, from the change events.
+ * An older client is refused and keeps its cached catalog. */
+export const MIN_CLIENT = "0.3.0";
 
 const CENTRAL = fileURLToPath(new URL("../..", import.meta.url));
 /** The client's version on this checkout (the release tags it; release.yml checks they match). */
