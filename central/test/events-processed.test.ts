@@ -100,31 +100,4 @@ describe("processed change events", () => {
     expect(marked().sort()).toEqual(["next@16.0.0", "next@16.0.0+guide.abcdef12", "next@16.1.0+docs.0123abcd"]);
     expect(markRecorded("next", () => false)).toBe(0);
   });
-
-  test("a coverage note is marked after its records are saved and before the publish, only when every call succeeded", async () => {
-    const extract = await import("../src/pipeline/extract.ts");
-    const events = await import("../src/pipeline/events.ts");
-    const stores = await import("../src/pipeline/store.ts");
-    const publish = await import("../src/pipeline/publish.ts");
-    const prereqs = await import("../src/pipeline/prereqs.ts");
-    const { synthesize } = await import("../src/onboarding/synthesis.ts");
-    const tech = { ...T, repo: "vercel/next.js", tag: "^v(.*)$" } as never;
-    const rel = note("16.2.0", "## Fixes\n- Internal refactor");
-    recordNotes(T, "releases", [rel], T0);
-    vi.spyOn(prereqs, "checkIncoming").mockResolvedValue(0);
-    const mark = vi.spyOn(events, "markProcessed");
-    const save = vi.spyOn(stores, "saveStore");
-    const pub = vi.spyOn(publish, "publishTechnology");
-    // A failed call: nothing is marked; the note is planned again.
-    vi.spyOn(extract, "extractRelease").mockResolvedValueOnce({ incoming: [], failed: 1 });
-    await expect(synthesize(tech, rel)).rejects.toThrow(/failed calls/);
-    expect(mark).not.toHaveBeenCalled();
-    // A release with no change in it: processed, though no record will ever name it.
-    vi.spyOn(extract, "extractRelease").mockResolvedValueOnce({ incoming: [], failed: 0 });
-    await synthesize(tech, rel);
-    expect(marked()).toEqual(["next@16.2.0"]);
-    const order = (s: { mock: { invocationCallOrder: number[] } }) => s.mock.invocationCallOrder;
-    expect(Math.max(...order(save))).toBeLessThan(order(mark)[0]!);
-    expect(order(mark)[0]!).toBeLessThan(Math.max(...order(pub)));
-  });
 });

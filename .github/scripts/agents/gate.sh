@@ -27,9 +27,10 @@ base=""
 if git fetch -q --depth=1 origin agent-memory 2>/dev/null; then
   base=$(git show FETCH_HEAD:state.json 2>/dev/null | jq -r --arg l "$lane" '.[$l].sha // empty' || true)
 fi
-# The newest earlier run whose `work (<lane> new)` job succeeded (agents.yml names the job so).
+# The newest earlier run on main (review events run on agent branches) whose `work (<lane> new)` job succeeded
+# (agents.yml names the job so).
 attempt=""
-runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/agents.yml/runs?status=completed&per_page=30" \
+runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/agents.yml/runs?branch=main&status=completed&per_page=100" \
   --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID:-0}) | \"\(.id):\(.head_sha)\"" 2>/dev/null || true)
 for row in $runs; do
   jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${row%%:*}/jobs" \

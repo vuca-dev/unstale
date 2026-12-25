@@ -219,11 +219,10 @@ test("with the period's tokens spent nothing starts, and the waiting job says wh
 });
 
 
-// --- work(): mocked discovery, release index, synthesis and docs pass ---
+// --- work(): mocked discovery, release index and docs pass ---
 async function mockWork(techs: Record<string, { repo: string; tags: string[]; size?: number }>) {
   const discovery = await import("../src/onboarding/discovery.ts");
   const fetching = await import("../src/pipeline/fetch.ts");
-  const synthesis = await import("../src/onboarding/synthesis.ts");
   const docs = await import("../src/docs/extract.ts");
   const descriptor = (purl: string): PublicTechnology => ({
     discovery_version: discovery.DISCOVERY_VERSION,
@@ -253,33 +252,9 @@ async function mockWork(techs: Record<string, { repo: string; tags: string[]; si
     };
   });
   vi.spyOn(fetching, "fetchGuides").mockResolvedValue([]);
-  const synth = vi.spyOn(synthesis, "synthesize").mockResolvedValue(1);
   vi.spyOn(docs, "dailyPass").mockResolvedValue(undefined as never);
-  vi.spyOn(docs, "extract").mockResolvedValue({} as never);
-  return { synth };
+  vi.spyOn(docs, "recordPlanned").mockResolvedValue({ notes: 0, held: 0 });
 }
-
-test("past its quarterly cap a technology's remaining notes wait behind other technologies", async () => {
-  const { synth } = await mockWork({
-    "pkg:npm/verbose": { repo: "ex/verbose", tags: ["v1.0.3", "v1.0.2", "v1.0.1"], size: 60 },
-    "pkg:npm/light": { repo: "ex/light", tags: ["v2.0.0"], size: 10 },
-  });
-  const service = new CoverageService(1, { advisories: false, limits: limits({ techQuarterTokens: 100 }), admission: async () => ({ admit: true, why: "test" }) });
-  try {
-    service.submit("pkg:npm/verbose");
-    service.submit("pkg:npm/light");
-    await vi.waitFor(() => expect(service.jobs.get("pkg:npm/verbose")?.state).toBe("monitoring"), { timeout: 3000 });
-    await vi.waitFor(() => expect(service.jobs.get("pkg:npm/light")?.state).toBe("monitoring"), { timeout: 3000 });
-    // The first note of the quarter passes; the second would pass the cap, so the light technology goes first and
-    // the verbose one's remaining notes drain afterwards, past its cap, from the period's budget.
-    expect(synth.mock.calls.map(([t]) => t.id)).toEqual(["verbose", "light", "verbose", "verbose"]);
-    const job = service.jobs.get("pkg:npm/verbose")!;
-    expect(job.overflow).toBe(quarterKey());
-    expect(job.quarter).toEqual({ key: quarterKey(), tokens: 180 });
-  } finally {
-    service.stop();
-  }
-});
 
 test("type stubs join the technology of the package they type when it is covered, and are parked otherwise", async () => {
   await mockWork({ "pkg:npm/lib": { repo: "ex/lib", tags: ["v1.0.0", "v0.9.0"] }, "pkg:npm/%40types/lib": { repo: "DefinitelyTyped/DefinitelyTyped", tags: [] }, "pkg:npm/%40types/gone": { repo: "DefinitelyTyped/DefinitelyTyped", tags: [] } });
@@ -301,24 +276,9 @@ test("type stubs join the technology of the package they type when it is covered
   }
 });
 
-test("the period's token budget is spent per note and a spent budget parks extraction until the next period", async () => {
-  const { synth } = await mockWork({ "pkg:npm/a": { repo: "ex/a", tags: ["v1.0.2", "v1.0.1"], size: 60 } });
-  const service = new CoverageService(1, { advisories: false, limits: limits({ tokensPerPeriod: 100 }), admission: async () => ({ admit: true, why: "test" }) });
-  try {
-    service.submit("pkg:npm/a");
-    await vi.waitFor(() => expect(service.jobs.get("pkg:npm/a")?.stage).toMatch(/coverage budget for this day spent/i), { timeout: 3000 });
-    // Not restarted while the period lasts.
-    await new Promise((r) => setTimeout(r, 50));
-    expect(synth).toHaveBeenCalledTimes(1);
-    expect(service.jobs.get("pkg:npm/a")?.state).toBe("queued");
-  } finally {
-    service.stop();
-  }
-});
-
-test("one repository and release stream is one technology: a second package joins the first instead of extracting again", async () => {
+test("one repository and release stream is one technology: a second package joins the first instead of being covered again", async () => {
   const tags = ["v2.1.0", "v2.0.0", "v1.9.0"];
-  const { synth } = await mockWork({
+  await mockWork({
     "pkg:npm/core": { repo: "ex/mono", tags },
     "pkg:npm/addon": { repo: "Ex/Mono", tags },
     "pkg:npm/other": { repo: "ex/mono", tags: ["other@1.0.0", "other@0.9.0"] },
@@ -327,7 +287,6 @@ test("one repository and release stream is one technology: a second package join
   try {
     service.register("pkg:npm/core", "198.51.100.1");
     await vi.waitFor(() => expect(service.jobs.get("pkg:npm/core")?.state).toBe("monitoring"), { timeout: 3000 });
-    expect(synth).toHaveBeenCalledTimes(3);
     service.register("pkg:npm/addon", "198.51.100.2");
     await vi.waitFor(() => expect(service.jobs.get("pkg:npm/addon")?.merged_into).toBe("pkg:npm/core"), { timeout: 3000 });
     const addon = service.jobs.get("pkg:npm/addon")!;
@@ -337,7 +296,6 @@ test("one repository and release stream is one technology: a second package join
     expect(core.descriptor?.components).toEqual(["pkg:npm/core", "pkg:npm/addon"]);
     expect(core.siblings).toEqual(["pkg:npm/addon"]);
     expect(core.demand).toBe(2);
-    expect(synth).toHaveBeenCalledTimes(3); // nothing extracted twice
     // Its public status carries the technology's counters, not its own zeros (which a client would read as a gap).
     const status = service.statuses().find((s) => s.purl === "pkg:npm/addon")!;
     expect([status.records, status.releases_total]).toEqual([core.records, core.releases_total]);
@@ -352,7 +310,6 @@ test("one repository and release stream is one technology: a second package join
     service.register("pkg:npm/other", "198.51.100.4");
     await vi.waitFor(() => expect(service.jobs.get("pkg:npm/other")?.state).toBe("monitoring"), { timeout: 3000 });
     expect(service.jobs.get("pkg:npm/other")?.merged_into).toBeUndefined();
-    expect(synth).toHaveBeenCalledTimes(5);
     // A refresh of the host rediscovers it and keeps its siblings.
     core.retry_at = "2020-01-01T00:00:00Z";
     (service as unknown as { pump: () => void }).pump();
@@ -403,35 +360,6 @@ test("the deprecation notice is read from either verdict shape and absent otherw
   expect(deprecationOf({ admit: false, why: "w", notice: { kind: "deprecated", message: "n" } } as never)).toBe("n");
   expect(deprecationOf({ admit: false, why: "w", notice: "deprecated" } as never)).toBe("w");
   expect(deprecationOf({ admit: true, why: "w" })).toBeUndefined();
-});
-
-test("a monitored technology's upgrade guide is extracted once, charged like a note", async () => {
-  const { synth } = await mockWork({ "pkg:npm/mui": { repo: "ex/mui", tags: ["v9.1.0"] } });
-  const fetching = await import("../src/pipeline/fetch.ts");
-  const guide = {
-    technology: "mui",
-    kind: "upgrade_guide" as const,
-    tag: "guide-9",
-    keyTag: "+guide.0123abcd",
-    version: "9.0.0",
-    date: "2026-04-08",
-    url: "https://mui.com/material-ui/migration/upgrade-to-v9/",
-    snapshot: "sha256:0123abcd" + "0".repeat(56),
-    notes: "## Removed `FormHelperTextProps`\n\nUse `slotProps.formHelperText` instead.",
-  };
-  const guides = vi.spyOn(fetching, "fetchGuides").mockResolvedValue([guide]);
-  const service = new CoverageService(1, { advisories: false, limits: limits(), admission: async () => ({ admit: true, why: "test" }) });
-  try {
-    service.register("pkg:npm/mui", "198.51.100.1");
-    await vi.waitFor(() => expect(service.jobs.get("pkg:npm/mui")?.state).toBe("monitoring"), { timeout: 3000 });
-    const job = service.jobs.get("pkg:npm/mui")!;
-    expect(synth.mock.calls.map(([, n]) => n.tag)).toEqual(["v9.1.0", "guide-9"]);
-    expect(job.guides_done).toEqual(["+guide.0123abcd:audience-v1"]);
-    expect(guides).toHaveBeenCalledWith(expect.objectContaining({ id: "mui" }), expect.any(Array), expect.objectContaining({ checked: true }));
-    expect(service.statuses().find((s) => s.purl === "pkg:npm/mui")).not.toHaveProperty("guides_done");
-  } finally {
-    service.stop();
-  }
 });
 
 test("bounded registry polling promotes changes, rotates attempts and leaves full security refreshes due", async () => {
@@ -555,65 +483,6 @@ test("a monitored technology past its quarterly cap is still checked for new rel
   expect(service.statuses().filter((x) => "refresh_checked" in x)).toEqual([]);
 });
 
-test("the release check of a technology past its cap reads its releases without extracting; its history then drains behind", async () => {
-  const { synth } = await mockWork({ "pkg:npm/verbose": { repo: "ex/verbose", tags: ["v1.0.3", "v1.0.2", "v1.0.1"], size: 60 } });
-  const fetching = await import("../src/pipeline/fetch.ts");
-  const events: string[] = [];
-  const read = vi.mocked(fetching.fetchReleases).getMockImplementation()!;
-  // Every read comes from the 12-hour cache, last refreshed upstream 10 hours ago.
-  const cached = new Date(Date.now() - 10 * 3600_000).toISOString();
-  vi.mocked(fetching.fetchReleases).mockImplementation(async (...a) => (events.push("releases"), { ...(await read(...a)), checked: cached }));
-  synth.mockImplementation(async () => (events.push("synthesize"), 1));
-  const service = new CoverageService(1, { advisories: false, limits: limits({ techQuarterTokens: 100 }), admission: async () => ({ admit: true, why: "test" }) }).hold();
-  const job = service.submit("pkg:npm/verbose");
-  const day = new Date(Date.now() - 86_400_000).toISOString();
-  Object.assign(job, { admitted: "used", monitored: day, refresh_checked: day, overflow: quarterKey(), quarter: { key: quarterKey(), tokens: 200 } });
-  await service.drain(Date.now() + 2000, 0, 1);
-  // First the due check (releases read, no note extracted), then the history, as tier 2 work from the period's budget:
-  // a read from the cache counts toward the interval, so the check does not run again at once.
-  expect(events.slice(0, 3)).toEqual(["releases", "releases", "synthesize"]);
-  expect(Date.parse(job.refresh_checked!)).toBeGreaterThan(Date.parse(day));
-  // The order of due checks keeps the upstream read, not the cached one's time.
-  expect(job.release_checked).toBe(cached);
-});
-
-test("a release check past the cap makes no model call and spends no token, and starts under a spent budget", async () => {
-  const tags = ["v1.0.2", "v1.0.1"];
-  const { synth } = await mockWork({
-    "pkg:npm/verbose": { repo: "ex/verbose", tags, size: 60 },
-    "pkg:npm/backlog": { repo: "ex/backlog", tags: ["v2.0.0"] },
-  });
-  const fetching = await import("../src/pipeline/fetch.ts");
-  const docs = await import("../src/docs/extract.ts");
-  const match = await import("../src/pipeline/match.ts");
-  vi.mocked(fetching.fetchGuides).mockResolvedValue([{ keyTag: "guide-v1", version: "1.0.0", notes: "y".repeat(400) }] as never);
-  const admitted: boolean[] = [];
-  vi.mocked(docs.extract).mockImplementation(async (_t, _l, _log, admit) => (admitted.push(admit!("z".repeat(400))), {} as never));
-  const judge = vi.spyOn(match, "mergeChunkDuplicates");
-  const read = vi.spyOn(fetching, "fetchReleases");
-  const advisories = await import("../src/pipeline/advisories.ts");
-  vi.spyOn(fetching, "advisoryReleases").mockResolvedValue([{}] as never);
-  const judgeAdvisories = vi.spyOn(advisories, "advisoryStage").mockResolvedValue(undefined as never);
-  const service = new CoverageService(1, { limits: limits({ techQuarterTokens: 100, tokensPerPeriod: 0 }), admission: async () => ({ admit: true, why: "test" }) }).hold();
-  const day = new Date(Date.now() - 86_400_000).toISOString();
-  const job = service.submit("pkg:npm/verbose");
-  Object.assign(job, { state: "monitoring", admitted: "used", monitored: day, release_checked: day, retry_at: day, overflow: quarterKey(),
-    quarter: { key: quarterKey(), tokens: 200 }, completed: tags.map((t, i) => `${t}:sha256:${String(i).padStart(64, "0")}:audience-v1`) });
-  const backlog = service.submit("pkg:npm/backlog");
-  Object.assign(backlog, { admitted: "used", demand: 1000 });
-  await service.drain(Date.now() + 2000, 0, 1);
-  expect(read.mock.calls.map(([t]) => t.id)).toEqual(["verbose"]);
-  expect(job.state).toBe("monitoring");
-  expect(job.quarter).toEqual({ key: quarterKey(), tokens: 200 });
-  expect(synth).not.toHaveBeenCalled();
-  expect(judge).not.toHaveBeenCalled();
-  expect(judgeAdvisories).not.toHaveBeenCalled();
-  expect(admitted).toEqual([false]);
-  // Work that may call a model still waits for the next period.
-  expect(backlog.state).toBe("queued");
-  expect(backlog.stage).toMatch(/coverage budget for this day spent/i);
-});
-
 test("while a popular refresh runs, the oldest-checked due refresh (by its upstream read) still takes the next slot", async () => {
   const service = new CoverageService(2, { limits: limits() }).hold();
   const ago = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString();
@@ -682,26 +551,6 @@ test("the failure estimate and the interval's past-due count follow the 12-hour 
   expect((service as unknown as { dueRefreshes(at?: number): { overdue: number } }).dueRefreshes(at).overdue).toBe(1);
 });
 
-test("a due refresh under its cap is no release check: it extracts, judges advisories and charges its tokens", async () => {
-  const tags = ["v1.0.2", "v1.0.1"];
-  const { synth } = await mockWork({ "pkg:npm/light": { repo: "ex/light", tags, size: 10 } });
-  const fetching = await import("../src/pipeline/fetch.ts");
-  const advisories = await import("../src/pipeline/advisories.ts");
-  vi.spyOn(fetching, "advisoryReleases").mockResolvedValue([{}] as never);
-  const judgeAdvisories = vi.spyOn(advisories, "advisoryStage").mockResolvedValue(undefined as never);
-  const service = new CoverageService(1, { limits: limits({ techQuarterTokens: 100 }), admission: async () => ({ admit: true, why: "test" }) }).hold();
-  const day = new Date(Date.now() - 86_400_000).toISOString();
-  const job = service.submit("pkg:npm/light");
-  // One release read before; the newer one is new. 20 of 100 tokens used this quarter.
-  Object.assign(job, { state: "monitoring", admitted: "used", monitored: day, release_checked: day, retry_at: day,
-    quarter: { key: quarterKey(), tokens: 20 }, completed: [`v1.0.1:sha256:${"1".padStart(64, "0")}:audience-v1`] });
-  await service.drain(Date.now() + 2000, 0, 1);
-  expect(synth).toHaveBeenCalledTimes(1);
-  expect(judgeAdvisories).toHaveBeenCalled();
-  expect(job.quarter).toEqual({ key: quarterKey(), tokens: 30 });
-  expect(job.state).toBe("monitoring");
-});
-
 test("a refresh for a detected version asks OSV again since the detection; an ordinary refresh does not", async () => {
   for (const detected of [true, false]) {
     vi.restoreAllMocks();
@@ -718,7 +567,7 @@ test("a refresh for a detected version asks OSV again since the detection; an or
     Object.assign(job, { state: "monitoring", admitted: "used", monitored: day, release_checked: day, retry_at: day, ...(detected ? { change_detected: at } : {}) });
     await service.drain(Date.now() + 2000, 0, 1);
     expect(stage).toHaveBeenCalled();
-    const opts = stage.mock.calls[0]![4]!;
+    const opts = stage.mock.calls[0]![3]!;
     if (detected) expect(opts).toMatchObject({ since: at });
     else expect(opts).not.toHaveProperty("since");
     expect(opts).not.toHaveProperty("refresh");
@@ -783,19 +632,16 @@ test("freshness counts the old tail by day and three days, and what cannot get y
     release_check_age_s_checkable: { p95: 24 * 7 * 3600, max: 24 * 7 * 3600 } });
 });
 
-test("a yielded check slice of the kept slot logs one line, is counted in kept_slot, and adds nothing to public status", async () => {
+test("a check slice of the kept slot finishes (central has no history left to extract), is counted in kept_slot, and adds nothing to public status", async () => {
   await mockWork({ "pkg:npm/verbose": { repo: "ex/verbose", tags: ["v1.0.3", "v1.0.2", "v1.0.1"], size: 60 } });
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
   const service = new CoverageService(1, { advisories: false, limits: limits({ techQuarterTokens: 100 }), admission: async () => ({ admit: true, why: "test" }) }).hold();
   const job = service.submit("pkg:npm/verbose");
   const day = new Date(Date.now() - 86_400_000).toISOString();
   Object.assign(job, { admitted: "used", monitored: day, refresh_checked: day, overflow: quarterKey(), quarter: { key: quarterKey(), tokens: 200 } });
   await service.drain(Date.now() + 2000, 0, 1);
-  const yielded = events(log, "slice_yielded");
-  // The check (no model call) yields its history to tier 2; the history slices after it are no check and no kept slot.
-  expect(yielded[0]).toEqual({ event: "slice_yielded", job: "pkg:npm/verbose", kind: "other", check: true, kept_slot: true, ms: expect.any(Number) });
-  expect(yielded.slice(1).every((e) => !e.check && !e.kept_slot)).toBe(true);
-  expect(service.metrics()!.kept_slot).toMatchObject({ started: 1, yielded: 1, finished: 0, failed: 0, due_before: 1, overdue_before: 1,
+  expect(job.state).toBe("monitoring");
+  expect(service.metrics()!.kept_slot).toMatchObject({ started: 1, yielded: 0, finished: 1, failed: 0, due_before: 1, overdue_before: 1,
     oldest_overdue_age_s_before: expect.any(Number), due_after: 0, overdue_after: 0, oldest_overdue_age_s_after: null });
   expect(service.metrics()!.kept_slot.oldest_overdue_age_s_before).toBeGreaterThanOrEqual(86_400);
   // Logging only: public status carries none of it (and no operator-only field).

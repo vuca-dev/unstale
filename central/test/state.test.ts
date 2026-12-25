@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { ensureLocal, techLocal } from "../src/state/client.ts";
 import { bucketCount, excluded, memberOf, TARGET_MEMBER } from "../src/state/layout.ts";
 import { DirRemote } from "../src/state/remote.ts";
-import { hydrate, localManifest, restore, retain, save, walk, type Manifest } from "../src/state/snapshot.ts";
+import { hydrate, localManifest, restore, retain, rotateLogs, save, walk, type Manifest } from "../src/state/snapshot.ts";
 import { pack, unpack } from "../src/state/tar.ts";
 import { docsStore } from "../src/docs/monitor.ts";
 import { hashedPacks, migrateCaches } from "../src/pipeline/packs.ts";
@@ -345,6 +345,20 @@ describe("save and restore", () => {
     expect(again).toMatchObject({ written: 0, cold: 5 });
     expect(await hydrate(b, remote, "archive:usage-2026-09.jsonl")).toBe("restored");
     expect(readFileSync(join(b, "central/archive/usage-2026-09.jsonl"), "utf8")).toBe(`${line("2026-09-30T23:59:00Z")}\n`);
+  });
+
+  test("rotating a month of log lines takes time linear in them, the months kept apart and in order", () => {
+    // 100,000 lines took 13 s when each line copied its month's lines so far; now well under a second.
+    const a = tmp("a");
+    const n = 100_000;
+    const lines = Array.from({ length: n }, (_, i) => JSON.stringify({ i, at: i < n / 2 ? "2026-10-31T00:00:00Z" : "2026-11-30T00:00:00Z" }));
+    put(a, "central/usage.jsonl", [...lines, JSON.stringify({ i: n, at: "2026-12-01T00:00:01Z" })].join("\n") + "\n");
+    const t0 = performance.now();
+    expect(rotateLogs(a, undefined, new Date("2026-12-01T01:00:00Z"))).toEqual(["usage-2026-10.jsonl", "usage-2026-11.jsonl"]);
+    expect(performance.now() - t0).toBeLessThan(4000);
+    expect(readFileSync(join(a, "central/archive/usage-2026-10.jsonl"), "utf8")).toBe(lines.slice(0, n / 2).join("\n") + "\n");
+    expect(readFileSync(join(a, "central/archive/usage-2026-11.jsonl"), "utf8")).toBe(lines.slice(n / 2).join("\n") + "\n");
+    expect(readFileSync(join(a, "central/usage.jsonl"), "utf8")).toBe(JSON.stringify({ i: n, at: "2026-12-01T00:00:01Z" }) + "\n");
   });
 
   test("a segment less than half live is compacted into the new one, and deleted once no kept manifest needs it", async () => {

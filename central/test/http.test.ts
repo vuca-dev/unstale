@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, test } from "vitest";
 import { assertFetchable, isBlockedAddress } from "../src/collector/url-safety.ts";
 import { DEFAULT_HTTP, FetchFailure, HttpClient, parseRetryAfter } from "../src/collector/http.ts";
@@ -161,6 +162,27 @@ describe("limits and retries", () => {
     const r = await e.collector.check(e.spec("/slow", { format: "markdown" }));
     expect(r.outcome).toMatchObject({ failure: "timeout" });
     expect(e.requests.filter((q) => q.path === "/slow").length).toBe(2);
+  });
+
+  test("a compressed body still arriving at the timeout fails as timeout, as a plain one does, and frees its slot", async () => {
+    e = await env();
+    const plain = Buffer.from(`<urlset>${Array.from({ length: 5000 }, (_, i) => `<url><loc>https://example.test/p/${i * 7919}</loc></url>`).join("")}</urlset>`);
+    const body = gzipSync(plain);
+    for (const [path, encoding] of [["/slow.gz", "gzip"], ["/slow", undefined]] as const)
+      e.route(path, (_q, res) => {
+        res.writeHead(200, { "content-type": "application/xml", ...(encoding ? { "content-encoding": encoding } : {}) });
+        const data = encoding ? body : plain;
+        let off = 0;
+        const t = setInterval(() => (off < data.length ? res.write(data.subarray(off, (off += 256))) : (clearInterval(t), res.end())), 20);
+        res.on("close", () => clearInterval(t));
+      });
+    e.route("/next", (_q, res) => void res.writeHead(200, { "content-type": "text/plain" }).end("next"));
+    const client = new HttpClient({ ...DEFAULT_HTTP, allowHosts: ["127.0.0.1"], timeoutMs: 300, retries: 0, perHost: 1 });
+    // Piped into the decoder, the gzip read never settled: the race's 3 s won and the host's one slot stayed taken.
+    const settled = (p: Promise<unknown>) => Promise.race([p.then(() => "ok", (x: unknown) => (x instanceof FetchFailure ? x.kind : String(x))), sleep(3_000).then(() => "pending")]);
+    expect(await settled(client.get(`${e.base}/slow.gz`, {}))).toBe("timeout");
+    expect(await settled(client.get(`${e.base}/slow`, {}))).toBe("timeout");
+    expect(await settled(client.get(`${e.base}/next`, {}))).toBe("ok");
   });
 
   test("HTTP errors are not retried", async () => {

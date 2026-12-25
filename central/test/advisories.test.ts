@@ -352,8 +352,13 @@ describe("advisories", () => {
       const kept = [...registryCache().entries()].filter(([name]) => name.startsWith("listings/")).map(([, v]) => v.toString("utf8")).join("\n");
       expect(kept).toContain('"maintainers":["keeper"]');
       expect(kept).not.toMatch(/example\.org|long text|publisher/);
-      // Past its lifetime (30 hours at most), read again.
+      // The scope's list past its lifetime (30 hours at most) is read again; the manifests (7 to 14 days) are not.
       vi.setSystemTime(Date.now() + 8 * 3600_000);
+      asked.length = 0;
+      expect(await eco.siblings!(tech("pkg:npm/%40shared/b"))).toEqual(a);
+      expect(asked.sort()).toEqual(["-/org/shared/package"]);
+      // Past 14 days, every one is read again.
+      vi.setSystemTime(Date.now() + 14 * 24 * 3600_000);
       asked.length = 0;
       expect(await eco.siblings!(tech("pkg:npm/%40shared/b"))).toEqual(a);
       expect(asked.sort()).toEqual(["-/org/shared/package", "@shared%2fa/latest", "@shared%2fb/latest", "@shared%2fc/latest"]);
@@ -458,13 +463,43 @@ describe("advisories", () => {
     }
   });
 
-  test("npm listings: each lives 24 to 30 hours by its URL, so one scope's entries come due in pieces", () => {
+  test("npm listings: a manifest lives 7 to 14 days, a list 24 to 30 hours, by URL and read time, so one scope's entries come due in pieces", () => {
+    const day = 24 * 3600_000;
+    const at = "2026-12-01T00:00:00Z";
     const urls = Array.from({ length: 200 }, (_, i) => `https://registry.npmjs.org/@big%2fp${i}/latest`);
-    const lives = urls.map(listingLifetimeMs);
-    expect(Math.min(...lives)).toBeGreaterThanOrEqual(24 * 3600_000);
-    expect(Math.max(...lives)).toBeLessThan(30 * 3600_000);
-    expect(new Set(lives.map((l) => Math.floor(l / 3600_000))).size).toBe(6);
-    expect(urls.map(listingLifetimeMs)).toEqual(lives);
+    const lives = urls.map((u) => listingLifetimeMs(u, at));
+    expect(Math.min(...lives)).toBeGreaterThanOrEqual(7 * day);
+    expect(Math.max(...lives)).toBeLessThan(14 * day);
+    expect(new Set(lives.map((l) => Math.floor(l / day))).size).toBe(7);
+    expect(urls.map((u) => listingLifetimeMs(u, at))).toEqual(lives);
+    // Read again later, the same URLs draw new lifetimes: entries read in one scan do not stay due together.
+    const later = urls.map((u) => listingLifetimeMs(u, "2026-12-09T00:00:00Z"));
+    expect(later.filter((l, i) => Math.floor(l / day) !== Math.floor(lives[i]! / day)).length).toBeGreaterThan(100);
+    const list = Array.from({ length: 200 }, (_, i) => listingLifetimeMs(`https://registry.npmjs.org/-/org/big${i}/package`, at));
+    expect(Math.min(...list)).toBeGreaterThanOrEqual(day);
+    expect(Math.max(...list)).toBeLessThan(30 * 3600_000);
+    expect(new Set(list.map((l) => Math.floor(l / 3600_000))).size).toBe(6);
+  });
+
+  test("npm listings: a scope scanned every 12 hours asks for a small share of its manifests each scan, never the whole scope", () => {
+    const H = 3600_000;
+    const t0 = Date.parse("2026-12-01T00:00:00Z");
+    const urls = Array.from({ length: 2000 }, (_, i) => `https://registry.npmjs.org/@big%2fp${i}/latest`);
+    const checked = new Map<string, number>();
+    const asked: number[] = [];
+    for (let t = 0; t <= 60 * 24 * H; t += 12 * H) {
+      let n = 0;
+      for (const u of urls) {
+        const c = checked.get(u);
+        if (c !== undefined && t - c < listingLifetimeMs(u, new Date(t0 + c).toISOString().replace(/\.\d+Z$/, "Z"))) continue;
+        checked.set(u, t);
+        n++;
+      }
+      asked.push(n);
+    }
+    // After the first read, and once the first generation has spread (30 days): about a fourteenth a scan (24 hours
+    // apiece, the whole scope came due at once every third scan).
+    expect(Math.max(...asked.slice(60))).toBeLessThan(urls.length / 10);
   });
 
   test("an OSV query whose connection drops is tried again; one that keeps failing names its cause", async () => {

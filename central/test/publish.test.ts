@@ -84,7 +84,7 @@ describe("publish", () => {
     publishTechnology(fixture(), CHECKED, b); // a rerun over existing output
     expect(files(b)).toEqual(files(a));
     expect(Object.keys(files(a)).sort()).toEqual(expect.arrayContaining(["v1/root.json", "v1/tech/next.json"]));
-    expect(JSON.parse(readFileSync(join(a, "v1", "root.json"), "utf8"))).toEqual({ schema: 1, min_client: "0.1.0", latest_client: manifestVersion(CLIENT_MANIFEST) });
+    expect(JSON.parse(readFileSync(join(a, "v1", "root.json"), "utf8"))).toEqual({ schema: 1, min_client: "0.3.0", latest_client: manifestVersion(CLIENT_MANIFEST) });
   });
 
   test("the root names the client's released version and the notice file's announcement, when there is one", () => {
@@ -92,9 +92,9 @@ describe("publish", () => {
     const manifest = join(dir, "Cargo.toml");
     writeFileSync(manifest, '[package]\nname = "unstale"\nversion = "0.3.2"\n\n[dependencies]\nclap = { version = "4" }\n');
     const none = join(dir, "absent.json");
-    expect(JSON.parse(rootText({ manifest, notice: none }))).toEqual({ schema: 1, min_client: "0.1.0", latest_client: "0.3.2" });
+    expect(JSON.parse(rootText({ manifest, notice: none }))).toEqual({ schema: 1, min_client: "0.3.0", latest_client: "0.3.2" });
     // No manifest (a container holds only src/): no latest_client, the root still publishes.
-    expect(JSON.parse(rootText({ manifest: none, notice: none }))).toEqual({ schema: 1, min_client: "0.1.0" });
+    expect(JSON.parse(rootText({ manifest: none, notice: none }))).toEqual({ schema: 1, min_client: "0.3.0" });
     const notice = join(dir, "notice.json");
     writeFileSync(notice, JSON.stringify({ id: "keys-2026-11", until: "2026-11-30", text: "Run `unstale setup`." }));
     const text = rootText({ manifest, notice });

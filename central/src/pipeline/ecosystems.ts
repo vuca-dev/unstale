@@ -198,8 +198,13 @@ async function getJson(url: string): Promise<unknown> {
 // later cycles and runs reuse it), keyed by the request URL, and one request serves every lookup in flight in this
 // process. Only the fields the lookups use are kept. A 404 is the registry's answer and is kept; a failed or
 // rate-limited read throws as before and is never kept, nor is a search page past the first that came back empty (a
-// list that ended early). An entry lives 24 to 30 hours, by its URL's hash, so a scope read in one scan comes due in
-// pieces rather than all at once; past its lifetime it is read again, never served.
+// list that ended early). A scope's list and a search page live 24 to 30 hours; a package's latest manifest (its
+// repository and maintainers, which seldom change) 7 to 14 days, so a package new to the scope (no manifest kept) is
+// still found within a day. A scope is scanned every 12 hours (the refresh interval): when manifests lived 24 to 30
+// hours too, a scope read in one scan came due whole in a later one (every 11,427 `@types` manifests at once), npm
+// refused it (HTTP 429, Retry-After about 10 minutes, which holds every start of the drain), and most of an ingest
+// run's 30 to 76 minutes of such pauses (2026-12-11..15) began at one. Spread over a week, a scan of `@types` asks
+// for about 540 manifests, at most about 660. Past its lifetime an entry is read again, never served.
 //
 // The cache holds hundreds of megabytes of other entries in 256 packs, and a lookup reads its whole pack: the first
 // lookup in a pack reads that pack's listings into memory for the life of the process, and new answers are written
@@ -207,9 +212,15 @@ async function getJson(url: string): Promise<unknown> {
 
 const LISTING_MIN_MS = 24 * 3600_000;
 const LISTING_SPREAD_MS = 6 * 3600_000;
-/** How long the listing at `url` is reused: 24 hours, plus up to 6 more by the URL's hash. */
-export const listingLifetimeMs = (url: string): number =>
-  LISTING_MIN_MS + Math.floor((parseInt(sha256(url).slice(0, 8), 16) / 0x1_0000_0000) * LISTING_SPREAD_MS);
+const MANIFEST_MIN_MS = 7 * 24 * 3600_000;
+const MANIFEST_SPREAD_MS = 7 * 24 * 3600_000;
+/** How long the listing at `url`, read at `checked`, is reused: a package's latest manifest 7 days plus up to 7 more,
+ * anything else 24 hours plus up to 6 more, by the hash of the URL and the time it was read (a fixed share per URL
+ * would keep a scope read in one scan coming due in the same few scans for good). */
+export function listingLifetimeMs(url: string, checked: string): number {
+  const [min, spread] = /\/latest$/.test(url) ? [MANIFEST_MIN_MS, MANIFEST_SPREAD_MS] : [LISTING_MIN_MS, LISTING_SPREAD_MS];
+  return min + Math.floor((parseInt(sha256(`${url}\n${checked}`).slice(0, 8), 16) / 0x1_0000_0000) * spread);
+}
 const LISTINGS = "listings/";
 const listingKey = (url: string) => `${LISTINGS}${sha256(url).slice(0, 32)}`;
 type KeptListing = { checked: string; url: string; value: unknown };
@@ -263,7 +274,7 @@ async function listing<T>(url: string, keep: (doc: unknown) => T, whole: (value:
     await breathe();
   }
   const hit = keptListing(key);
-  if (hit && hit.url === url && Date.now() - Date.parse(hit.checked) < listingLifetimeMs(url)) return (hit.value as T | null) ?? undefined;
+  if (hit && hit.url === url && Date.now() - Date.parse(hit.checked) < listingLifetimeMs(url, hit.checked)) return (hit.value as T | null) ?? undefined;
   let pending = listingsInFlight.get(url) as Promise<T | undefined> | undefined;
   if (!pending) {
     pending = (async () => {

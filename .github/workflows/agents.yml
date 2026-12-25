@@ -18,8 +18,8 @@
 # work (the model): read-only token, no write credential, no Cloudflare or signing secrets, and a tool allowlist
 # (ALLOWED_TOOLS: files, builds, tests, git without push, read-only gh; no web fetch, no curl), with the OAuth token
 # scrubbed from the commands it runs and no project settings or hooks loaded; commits locally and
-# leaves patches, PR text, replies and its log as an artifact. Evals may call models through AGENT_AI_GATEWAY_API_KEY
-# (a separate key, revocable on its own) within AGENT_EVAL_BUDGET_USD a run.
+# leaves patches, PR text, replies and its log as an artifact. It holds no model provider key: an eval that
+# needs model calls is left for a local run.
 # credentials (no model, no checkout): fails the run before the model when AGENT_GH_TOKEN is refused or cannot push,
 # and warns two weeks before it expires.
 # publish (no model, no code from the agent's branch): the only job that uses AGENT_GH_TOKEN to write; refuses changes
@@ -35,8 +35,8 @@
 #
 # Secrets: CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`), AGENT_GH_TOKEN (fine-grained, this repository only:
 # contents and pull requests read/write; github.com/settings/personal-access-tokens/new?name=unstale-agents&target_name=vuca-dev&expires_in=366&contents=write&pull_requests=write
-# then pick this repository), AGENT_AI_GATEWAY_API_KEY (optional), CLOUDFLARE_API_TOKEN and
-# CLOUDFLARE_ACCOUNT_ID (read for analytics). Variable: AGENT_EVAL_BUDGET_USD (default 5).
+# then pick this repository), CLOUDFLARE_API_TOKEN and
+# CLOUDFLARE_ACCOUNT_ID (read for analytics).
 # Branches agent-memory and agent/** are limited to admins by repository rulesets.
 name: agents
 
@@ -253,7 +253,7 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' -u "x-access-token:$TOKEN" \
             "https://github.com/$GITHUB_REPOSITORY.git/info/refs?service=git-receive-pack")
           [ "$code" = "200" ] || fail "cannot push (HTTP $code): it needs contents read/write on this repository"
-          expires=$(grep -i '^github-authentication-token-expiration:' "$RUNNER_TEMP/headers" | cut -d' ' -f2- | tr -d '\r')
+          expires=$(grep -i '^github-authentication-token-expiration:' "$RUNNER_TEMP/headers" | cut -d' ' -f2- | tr -d '\r' || true)
           if [ -z "$expires" ]; then echo "AGENT_GH_TOKEN does not expire"; exit 0; fi
           days=$(( ($(date -ud "$expires" +%s) - $(date -u +%s)) / 86400 ))
           echo "AGENT_GH_TOKEN expires $expires (in $days days)"
@@ -319,8 +319,6 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          AI_GATEWAY_API_KEY: ${{ secrets.AGENT_AI_GATEWAY_API_KEY }}
-          EVAL_BUDGET_USD: ${{ vars.AGENT_EVAL_BUDGET_USD || '5' }}
           BASE_SHA: ${{ needs.gate.outputs.base }}
           ROUND: ${{ needs.gate.outputs.round }}
           PR: ${{ needs.gate.outputs.pr }}
@@ -334,7 +332,6 @@ jobs:
             echo "- LANE=$LANE MODE=$MODE today=$(date -u +%Y-%m-%d)"
             echo "- Repository checkout: $PWD (HEAD $START). BASE_SHA (last run reviewed): ${BASE_SHA:-none}"
             echo "- OUT=$OUT MEMORY_DIR=$MEMORY_DIR OBS_DIR=$OBS_DIR"
-            echo "- Eval model budget: \$${EVAL_BUDGET_USD} this run; AI_GATEWAY_API_KEY is $([ -n "$AI_GATEWAY_API_KEY" ] && echo set || echo 'not set: no model calls for evals')."
             echo "- Tools outside the allowlist are denied; work within it rather than retrying."
             if [ "$MODE" = round ]; then
               echo "- Review round $ROUND of at most $ROUND_MAX on PR #$PR. Findings to answer: REVIEW_FILE=$REVIEW_FILE"
@@ -403,7 +400,6 @@ jobs:
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_REF: ${{ needs.gate.outputs.head_ref }}
           SCAN_CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          SCAN_AGENT_AI_GATEWAY_API_KEY: ${{ secrets.AGENT_AI_GATEWAY_API_KEY }}
         run: |
           OUT="$RUNNER_TEMP/out" WORK="$GITHUB_WORKSPACE/work" TRUSTED="$GITHUB_WORKSPACE/trusted/.github/scripts/agents" \
             REVIEW_FILE="$RUNNER_TEMP/in/review.json" bash "$GITHUB_WORKSPACE/trusted/.github/scripts/agents/publish.sh"

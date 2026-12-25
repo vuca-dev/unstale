@@ -1,6 +1,6 @@
 // The central pipeline's command line.
 //
-//   npm run pipeline -- [--tech next] [--limit 3] [--refresh] [--offline] [--no-guides] [--no-docs] [--no-publish] [--sample] [--no-budget]
+//   npm run pipeline -- [--tech next] [--limit 3] [--refresh] [--offline] [--no-guides] [--no-docs] [--no-publish] [--sample]
 // (--sample: draw a rarity sample for a technology that has none, off by default; an existing sample still counts;
 // --no-sample is accepted and is the default;
 //      --offline: use the stored release lists whatever their age; --no-docs: no docs pass and no docs section notes)
@@ -9,33 +9,28 @@
 //   npm run catalog -- merge <from-id> <into-id> [--note text] [--no-publish]
 //   npm run catalog -- retract <id> [--note text] [--no-publish]
 //   npm run catalog -- publish [--tech next]
-//   npm run catalog -- dedupe [--tech next | --all] [--no-chunks] [--no-publish]   (records cut from one release-note item, and
-//     the same change in two parts of one release body, merged; match.ts mergeSplitRecords, mergeChunkDuplicates)
+//   npm run catalog -- dedupe [--tech next | --all] [--no-publish]   (records cut from one release-note item merged;
+//     match.ts mergeSplitRecords)
 //   npm run catalog -- type-stubs [--tech next | --all] [--offline] [--no-publish]   (deprecations from the technology's
 //     type stubs' declarations; type-stubs.ts. The pipeline and the onboarding service run it after ingest)
-//   npm run catalog -- advisory-apis [--tech next | --all] [--no-publish]   (each advisory's affected APIs from the OSV cache,
-//     one cached extraction-model call per advisory; advisory-apis.ts. The advisories stage runs it after attaching)
 //   npm run catalog -- check-prerequisites [--tech next] [--no-publish]   (npm registry check of a store built before it)
 //   npm run catalog -- advisories [--tech next] [--offline] [--no-publish]   (the advisories stage: OSV, resolve, attach)
 //   npm run catalog -- prune [--dry-run]   (delete shards unreferenced for more than 7 days; prune.ts)
 //   npm run catalog -- export <dir>   (prune, then the static tree for GitHub Pages or any static host; export.ts)
-//   npm run catalog -- usage   (model calls and tokens by provider, then by phase: onboarding, monitoring; usage.ts)
+//   npm run catalog -- usage   (model calls and tokens by provider in the usage log, then by phase; usage.ts. Central makes
+//     no model calls: the log holds the calls made before inference moved to the client)
 //
 // Corrections: revision fields (change_type, breaking, releases, prerequisites, requires, replaces, or --claim for a
 // meaningful correction of the claim) bump `revision`; label fields bump `label_version`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { advisoryStage, advisoryStats, aliasDetails, fetchAdvisories, osvTexts } from "./advisories.ts";
-import { attachAdvisoryApis, packageNamesOf } from "./advisory-apis.ts";
-import { extractModel, llmStats } from "./llm.ts";
-import { PipelineBudget } from "./budget.ts";
+import { advisoryStage, advisoryStats } from "./advisories.ts";
 import { fetchReleases } from "./fetch.ts";
-import { usageStats } from "./classify/adapter.ts";
 import { withTechLock, withTechLockSync } from "./lock.ts";
 import { catalogDir, centralDir } from "./paths.ts";
-import { makeClassifier, runTechnology, technologies, type TechReport } from "./pipeline.ts";
-import { mergeChunkDuplicates, mergeSplitRecords } from "./match.ts";
+import { runTechnology, technologies, type TechReport } from "./pipeline.ts";
+import { mergeSplitRecords } from "./match.ts";
 import { typeStubDeprecations } from "./type-stubs.ts";
 import { exportCatalog } from "./export.ts";
 import { pruneCatalog } from "./prune.ts";
@@ -45,7 +40,7 @@ import { checkStore } from "./prereqs.ts";
 import { registryStats } from "./registry.ts";
 import { ShardLine } from "../schema/catalog.ts";
 import { applyChange, LABEL_FIELDS, loadStore, mergeInto, retract, REVISION_FIELDS, saveStore, type EditableField, type StoredRecord } from "./store.ts";
-import { TECHNOLOGIES, type Technology } from "./technologies.ts";
+import { TECHNOLOGIES } from "./technologies.ts";
 import { jevAttribution, loadPrices, monitoredTechnologies, providerAttribution, usageByPhase } from "./usage.ts";
 import { pool, readJson, withUsagePhase } from "./util.ts";
 import { techLocal } from "../state/client.ts";
@@ -85,10 +80,9 @@ function techOf(id: string): string {
 async function pipeline(args: string[]): Promise<void> {
   const { values } = parseArgs({
     args,
-    options: { tech: { type: "string" }, limit: { type: "string" }, refresh: { type: "boolean" }, "no-publish": { type: "boolean" }, "no-sample": { type: "boolean" }, sample: { type: "boolean" }, offline: { type: "boolean" }, "no-guides": { type: "boolean" }, "no-docs": { type: "boolean" }, "no-advisories": { type: "boolean" }, "no-budget": { type: "boolean" } },
+    options: { tech: { type: "string" }, limit: { type: "string" }, refresh: { type: "boolean" }, "no-publish": { type: "boolean" }, "no-sample": { type: "boolean" }, sample: { type: "boolean" }, offline: { type: "boolean" }, "no-guides": { type: "boolean" }, "no-docs": { type: "boolean" }, "no-advisories": { type: "boolean" } },
   });
   const t0 = Date.now();
-  const cls = makeClassifier();
   const opts = {
     ...(values.limit ? { limit: Number(values.limit) } : {}),
     refresh: !!values.refresh,
@@ -98,9 +92,6 @@ async function pipeline(args: string[]): Promise<void> {
     advisories: !values["no-advisories"],
     publish: !values["no-publish"],
     sample: !!values.sample && !values["no-sample"],
-    // The coverage budget (budget.ts): notes that reach the extraction model are charged first; --no-budget for a
-    // maintainer's deliberate rebuild.
-    ...(values["no-budget"] ? {} : { budget: new PipelineBudget() }),
   };
   const list = technologies(values.tech);
   // A catalog technology never ingested is being onboarded; every other run monitors it (util.ts, usage phases).
@@ -109,27 +100,9 @@ async function pipeline(args: string[]): Promise<void> {
     const s = loadStore(t.id);
     return [t.id, Object.keys(s.ingested).length || Object.keys(s.records).length ? ("monitoring" as const) : ("onboarding" as const)];
   }));
-  const run = (t: (typeof list)[number], o: Parameters<typeof runTechnology>[1]) => withUsagePhase(phases.get(t.id)!, t.id, () => runTechnology(t, o, cls));
-  const reports: TechReport[] = await Promise.all(list.map((t) => run(t, opts)));
-  // Technologies past their quarterly cap go last: a second pass with the cap lifted, while the period budget lasts.
-  const over = list.filter((_, i) => reports[i]!.deferred?.cap);
-  if (over.length && opts.budget && opts.budget.tokensLeft() > 0) {
-    console.log(`second pass, quarterly cap lifted: ${over.map((t) => t.id).join(", ")}`);
-    const again = await Promise.all(over.map((t) => run(t, { ...opts, liftCap: true })));
-    for (const r of again) reports[reports.findIndex((x) => x.technology === r.technology)] = r;
-  }
+  const reports: TechReport[] = await Promise.all(list.map((t) => withUsagePhase(phases.get(t.id)!, t.id, () => runTechnology(t, opts))));
   for (const r of reports) console.log(JSON.stringify(r));
-  const summary = {
-    wall_s: Math.round((Date.now() - t0) / 1000),
-    extract_model: extractModel(),
-    llm: llmStats,
-    classifier_answers: cls.counts,
-    classifier_cache_hits: cls.cacheHits(),
-    classifier_fallbacks: cls.fallbacks,
-    jev_disabled: cls.disabled,
-    uncached_calls: usageStats,
-    ...(opts.budget ? { budget_tokens_left: opts.budget.tokensLeft(), deferred: reports.reduce((n, r) => n + (r.deferred?.budget ?? 0) + (r.deferred?.cap ?? 0), 0) } : {}),
-  };
+  const summary = { wall_s: Math.round((Date.now() - t0) / 1000) };
   console.log(JSON.stringify(summary));
 }
 
@@ -230,42 +203,35 @@ async function main(): Promise<void> {
     case "advisories": {
       // The advisories stage alone on an existing store (the pipeline and the onboarding service run it after ingest).
       const { values } = parseArgs({ args: rest, options: { tech: { type: "string" }, offline: { type: "boolean" }, refresh: { type: "boolean" }, "no-publish": { type: "boolean" } } });
-      const cls = makeClassifier();
       for (const t of technologies(values.tech)) await withTechLock(t.id, "advisories", async () => {
         const fetched = await fetchReleases(t, { offline: true });
         const s = loadStore(t.id);
-        const r = await advisoryStage(t, s, fetched.notes, (st, q) => cls.classify(st, q), { offline: !!values.offline, refresh: !!values.refresh });
+        const r = await advisoryStage(t, s, fetched.notes, { offline: !!values.offline, refresh: !!values.refresh });
         saveStore(s);
         console.log(JSON.stringify({ technology: t.id, ...r }));
         if (!values["no-publish"]) republish(t.id);
       });
-      console.log(JSON.stringify({ classifier: cls.counts, uncached_calls: usageStats, network: advisoryStats }));
+      console.log(JSON.stringify({ network: advisoryStats }));
       return;
     }
     case "dedupe": {
-      // The pipeline and the onboarding service run both passes after ingest; this runs them alone, on every stored
-      // technology with --all (records/*.json, onboarded ones included).
-      const { values } = parseArgs({ args: rest, options: { tech: { type: "string" }, all: { type: "boolean" }, "no-chunks": { type: "boolean" }, "no-publish": { type: "boolean" } } });
+      // The pipeline and the onboarding service run this pass; this runs it alone, on every stored technology with --all
+      // (records/*.json, onboarded ones included).
+      const { values } = parseArgs({ args: rest, options: { tech: { type: "string" }, all: { type: "boolean" }, "no-publish": { type: "boolean" } } });
       const dir = join(centralDir(), "records");
       // --all: the stores on disk (a restored state hydrates a technology's store on first use; hydrate it first).
       const ids = values.all ? (existsSync(dir) ? readdirSync(dir) : []).filter((f) => f.endsWith(".json")).map((f) => readJson<{ technology: string }>(join(centralDir(), "records", f))!.technology) : technologies(values.tech).map((t) => t.id);
-      const cls = makeClassifier();
-      const total = { split: 0, chunks: 0 };
+      let total = 0;
       for (const id of ids) await withTechLock(id, "dedupe", async () => {
         const s = loadStore(id);
         const split = mergeSplitRecords(s).length;
-        const judged = values["no-chunks"] ? [] : await mergeChunkDuplicates(s, TECHNOLOGIES[id]?.name ?? id.replace(/-[0-9a-f]{8}$/, ""), (st, q) => cls.classify(st, q));
-        const chunks = judged.filter((j) => j.outcome === "same").length;
-        // Judgements are kept (history) even when nothing merged, so a rerun does not ask them again.
-        if (judged.length && !split && !chunks) saveStore(s);
-        if (!split && !chunks) return;
-        total.split += split;
-        total.chunks += chunks;
+        if (!split) return;
+        total += split;
         saveStore(s);
-        console.log(JSON.stringify({ technology: id, split, chunks }));
+        console.log(JSON.stringify({ technology: id, split }));
         if (!values["no-publish"]) republish(id);
       });
-      console.log(JSON.stringify({ technologies: ids.length, merged: total, classifier: cls.counts, uncached_calls: usageStats }));
+      console.log(JSON.stringify({ technologies: ids.length, merged: total }));
       return;
     }
     case "type-stubs": {
@@ -286,28 +252,6 @@ async function main(): Promise<void> {
         }),
       );
       console.log(JSON.stringify({ technologies: ids.length, added: total }));
-      return;
-    }
-    case "advisory-apis": {
-      const { values } = parseArgs({ args: rest, options: { tech: { type: "string" }, all: { type: "boolean" }, "no-publish": { type: "boolean" } } });
-      const ids = values.all ? (existsSync(join(centralDir(), "records")) ? readdirSync(join(centralDir(), "records")) : []).filter((f) => f.endsWith(".json")).map((f) => readJson<{ technology: string }>(join(centralDir(), "records", f))!.technology) : technologies(values.tech).map((t) => t.id);
-      const total = { advisories: 0, named: 0, records: 0 };
-      await pool(ids, 4, (id) =>
-        withTechLock(id, "advisory-apis", async () => {
-          // Cached packages and advisories; missing alias entries are fetched once.
-          const purls = readJson<{ purls?: string[] }>(join(centralDir(), "advisories", techLocal(id), "packages.json"))?.purls;
-          if (!purls?.length) return;
-          const t = TECHNOLOGIES[id] ?? ({ id, name: id, repo: "", components: purls, tag: /^$/, clean: (b: string) => b } as Technology);
-          const advisories = await fetchAdvisories(t, { offline: true });
-          if (!advisories.length) return;
-          const s = loadStore(id);
-          const r = await attachAdvisoryApis(s, advisories, packageNamesOf([...t.components, ...purls]), await osvTexts(t), (x) => aliasDetails(t, x));
-          for (const k of Object.keys(total) as Array<keyof typeof total>) total[k] += r[k];
-          saveStore(s);
-          if (!values["no-publish"]) republish(id);
-        }),
-      );
-      console.log(JSON.stringify({ technologies: ids.length, ...total, model: llmStats }));
       return;
     }
     case "publish": {

@@ -8,6 +8,7 @@ import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { LookupFunction } from "node:net";
+import { pipeline } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { assertFetchable, BlockedUrlError, isBlockedAddress } from "./url-safety.ts";
@@ -319,7 +320,9 @@ async function readCapped(res: IncomingMessage, headers: Headers, max: number): 
     throw new FetchFailure("too_large", `content-length ${declared} > ${max}`);
   }
   const decoder = encoding === "gzip" || encoding === "x-gzip" ? createGunzip() : encoding === "br" ? createBrotliDecompress() : encoding === "deflate" ? createInflate() : undefined;
-  const stream = decoder ? res.pipe(decoder) : res;
+  // `pipeline`, not `pipe`: a response destroyed mid-body (the request's timeout) must end the decoder's read with its
+  // error. Piped, the decoder waited for an end that never came, and the request and its slots were held for good.
+  const stream = decoder ? pipeline(res, decoder, () => {}) : res;
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {

@@ -295,10 +295,9 @@ test("registration is strict, persisted, deduplicated and resumes interrupted jo
     service.stop();
   }
 });
-test("cold jobs publish early, interleave history with the docs module's pass and never synthesize a baseline", async () => {
+test("a cold job publishes its change events and the docs pass in one slice, makes no model call and is monitored", async () => {
   const discovery = await import("../src/onboarding/discovery.ts");
   const fetching = await import("../src/pipeline/fetch.ts");
-  const synthesis = await import("../src/onboarding/synthesis.ts");
   const docs = await import("../src/docs/extract.ts");
   const t = {
     discovery_version: 1,
@@ -312,92 +311,74 @@ test("cold jobs publish early, interleave history with the docs module's pass an
     homepage: "https://docs.example.com",
   };
   vi.spyOn(discovery, "discoverTechnology").mockResolvedValue(t);
-  vi.spyOn(fetching, "fetchReleases").mockResolvedValue({
-    checked: "2026-10-15T00:00:00Z",
+  const releases = (n: number, checked: string) => ({
+    checked,
     stats: { requests: 1, newReleases: 4 },
-    notes: Array.from({ length: 4 }, (_, i) => ({
+    notes: Array.from({ length: n }, (_, i) => ({
       technology: t.id,
       tag: `v1.${i + 1}.0`,
       version: `1.${i + 1}.0`,
-      date: "2026-10-15",
+      date: i < 4 ? "2026-10-15" : "2026-10-20",
       url: `https://github.com/example/example/releases/tag/v1.${i + 1}.0`,
       snapshot: "sha256:" + String(i).repeat(64),
       notes: "Source content",
     })),
   });
-  const synth = vi.spyOn(synthesis, "synthesize").mockImplementation(async (_t, note) => {
-    logUsage({ api: "test", call: "synth", version: note.version });
-    return 7;
-  });
-  // The docs module's pass: a baseline of 130 pages (no events), so nothing is planned for extraction.
+  vi.spyOn(fetching, "fetchReleases").mockResolvedValue(releases(4, "2026-10-15T00:00:00Z"));
+  // The docs module's pass: a baseline of 130 pages (no events).
   const pass = vi.spyOn(docs, "dailyPass").mockImplementation(async (_t, o) => {
     logUsage({ api: "test", call: "docs" });
     for (let i = 1; i <= 130; i++) o.progress?.(i, 130);
     writeAtomic(join(dir, "central", "docs", t.id, "state.json"), JSON.stringify({ at: new Date().toISOString() }));
     return { technology: t.id, sites: [{ site: t.homepage, prefix: "", method: "sitemap", pages: 130, copyRule: "html", dropped: {} as never, namespaces: [] }], checked: 130, at: new Date().toISOString(), left: 0, outcomes: { first_seen: 130 }, events: {}, sections: { publishable: 0, held: {} }, baseline: true };
   });
-  const plan = vi.spyOn(docs, "extract");
-  // The advisories stage asks OSV; answered here with no advisories, so the test does not wait on the network.
-  vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ vulns: [] })));
+  const recorded = vi.spyOn(docs, "recordPlanned");
+  // The advisories stage asks OSV; answered here with no advisories. Every request is kept.
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string | URL) => {
+    asked.push(String(url));
+    return new Response(JSON.stringify({ vulns: [] }));
+  });
   const service = new CoverageService(1, {
     admission: async () => ({ admit: true, why: "test" }),
   });
   try {
     service.submit(t.purl);
-    await vi.waitFor(
-      () => expect(service.status(t.purl)?.state).toBe("monitoring"),
-      { timeout: 3000 },
-    );
+    await vi.waitFor(() => expect(service.status(t.purl)?.state).toBe("monitoring"), { timeout: 3000 });
     const job = service.jobs.get(t.purl)!;
     expect(job.docs_done).toBe(130);
     expect(job.enumeration).toBe("complete");
-    expect(job.releases_done).toBe(4);
-    expect(pass).toHaveBeenCalled();
-    expect(plan).toHaveBeenCalled();
-    expect(synth).toHaveBeenCalledTimes(4); // no retrospective changes invented from docs baselines
-    // A later run: the docs are due again, history is complete; still nothing invented.
+    expect([job.releases_done, job.releases_total]).toEqual([4, 4]);
+    expect(job.records).toBe(0);
+    expect(service.status(t.purl)?.stage).not.toMatch(/source gap/);
+    expect(pass).toHaveBeenCalledTimes(1);
+    expect(recorded).toHaveBeenCalledTimes(1);
+    // A later run: the docs are due again; the slice ends monitoring again.
     job.docs_checked = "2020-01-01T00:00:00Z";
     job.retry_at = "2020-01-01T00:00:00Z";
     (service as unknown as { pump: () => void }).pump();
     await vi.waitFor(() => expect(pass).toHaveBeenCalledTimes(2), { timeout: 3000 });
     await vi.waitFor(() => expect(job.state).toBe("monitoring"), { timeout: 3000 });
-    expect(synth).toHaveBeenCalledTimes(4);
-    // Usage phases: the first coverage's calls are onboarding, finished once (the milestone); the later run's are
+    // Usage phases: the first coverage's work is onboarding, finished once (the milestone); the later run's is
     // monitoring.
     const usage = readFileSync(usageLog(), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
     const seen = usage.filter((l) => l.call === "docs" || l.milestone).map((l) => `${l.phase} ${l.tech} ${l.call ?? l.milestone}`);
-    expect(seen.join("\n")).toMatch(/^(onboarding example docs\n)+onboarding example onboarded\n(monitoring example docs\n?)+$/);
-    // Four new releases: the refresh reads three and yields (queued), the next slice reads the fourth. Both slices
-    // are monitoring, and the second one's end is no second first coverage.
-    vi.mocked(fetching.fetchReleases).mockResolvedValue({
-      checked: "2026-10-20T00:00:00Z",
-      stats: { requests: 1, newReleases: 4 },
-      notes: Array.from({ length: 8 }, (_, i) => ({
-        technology: t.id,
-        tag: `v1.${i + 1}.0`,
-        version: `1.${i + 1}.0`,
-        date: i < 4 ? "2026-10-15" : "2026-10-20",
-        url: `https://github.com/example/example/releases/tag/v1.${i + 1}.0`,
-        snapshot: "sha256:" + String(i).repeat(64),
-        notes: "Source content",
-      })),
-    });
+    // (A first slice is logged under the id it was submitted with, before its identity resolves.)
+    expect(seen.join("\n")).toMatch(/^(onboarding example(-[0-9a-f]{8})? docs\n)+onboarding example onboarded\n(monitoring example docs\n?)+$/);
+    // Four new releases detected: one slice reads all eight (no extraction to yield for) and the job is monitored.
+    vi.mocked(fetching.fetchReleases).mockResolvedValue(releases(8, "2026-10-20T00:00:00Z"));
     job.change_detected = new Date().toISOString();
     job.retry_at = "2020-01-01T00:00:00Z";
     (service as unknown as { pump: () => void }).pump();
-    await vi.waitFor(() => expect(synth).toHaveBeenCalledTimes(8), { timeout: 3000 });
+    await vi.waitFor(() => expect(job.releases_total).toBe(8), { timeout: 3000 });
     await vi.waitFor(() => expect(job.state).toBe("monitoring"), { timeout: 3000 });
+    expect(job.releases_done).toBe(8);
     expect(fetching.fetchReleases).toHaveBeenLastCalledWith(expect.objectContaining({ id: t.id }), { refresh: true });
     expect(job.change_detected).toBeUndefined();
     expect(job.release_checked).toBe("2026-10-20T00:00:00Z");
-    const states = readFileSync(join(dir, "central", "onboarding", "timeline.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l).state as string);
-    expect(states.lastIndexOf("queued")).toBeGreaterThan(states.indexOf("monitoring"));
-    const after = readFileSync(usageLog(), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
-    expect(after.filter((l) => l.call === "synth" && Number(String(l.version).split(".")[1]) > 4).map((l) => `${l.phase} ${l.version}`)).toEqual(
-      ["1.8.0", "1.7.0", "1.6.0", "1.5.0"].map((v) => `monitoring ${v}`),
-    );
-    expect(after.filter((l) => l.milestone)).toHaveLength(1);
+    expect(readFileSync(usageLog(), "utf8").trim().split("\n").filter((l) => JSON.parse(l).milestone)).toHaveLength(1);
     expect(service.statuses().find((s) => s.purl === t.purl)).not.toHaveProperty("monitored");
+    expect(asked.filter((u) => /typesafe|openai|vercel\.sh|anthropic|completions/i.test(u))).toEqual([]);
   } finally {
     service.stop();
   }
@@ -469,7 +450,7 @@ test("a cached release from a different monorepo component is retracted, never r
 test("a monitored job whose sources gave no release or no record says it is a source gap", () => {
   const docs = { enumeration: "complete", docs_done: 2, docs_total: 2, docs_failed: 0 };
   expect(monitoringStage({ ...docs, records: 0, releases_total: 0 })).toBe("source gap: no release notes found in its official sources (GitHub releases or changelog); 0 verified records; documentation monitored (2/2 pages)");
-  expect(monitoringStage({ ...docs, records: 0, releases_total: 3 })).toMatch(/^source gap: no records extracted from 3 release notes; 0 verified/);
+  expect(monitoringStage({ ...docs, records: 0, releases_total: 3 })).toBe("0 verified records; documentation monitored (2/2 pages)");
   expect(monitoringStage({ ...docs, records: 44, releases_total: 57 })).toBe("44 verified records; documentation monitored (2/2 pages)");
 });
 test("documentation reads as monitored only when pages were listed and all checked", () => {

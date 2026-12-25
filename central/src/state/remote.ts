@@ -131,30 +131,41 @@ export class GithubRemote implements Remote {
     return location;
   }
 
-  private async ranged(asset: Asset, start: number, end: number): Promise<Response> {
+  /** `take` reads the body inside the retry: a connection dropped mid-body (undici's "terminated") is retried too. */
+  private async ranged<T>(asset: Asset, start: number, end: number, take: (res: Response) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       const res = await fetch(await this.url(asset, attempt > 0), { headers: { range: `bytes=${start}-${end - 1}` } }).catch(
         (e: unknown) => ({ ok: false, status: 0, statusText: String(e) }) as Response,
       );
       const whole = start === 0 && end === asset.size;
-      if (res.status === 206 || (res.status === 200 && whole)) return res;
-      if (attempt >= 3) throw new Error(`${asset.name} bytes ${start}-${end}: ${res.status} ${res.statusText}`);
+      let failure = `${res.status} ${res.statusText}`;
+      if (res.status === 206 || (res.status === 200 && whole)) {
+        try {
+          return await take(res);
+        } catch (e) {
+          failure = `${res.status}, body: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
+      if (attempt >= 3) throw new Error(`${asset.name} bytes ${start}-${end}: ${failure}`);
       await sleep(2000 * 2 ** attempt);
     }
   }
 
   async read(asset: Asset, start = 0, end = asset.size): Promise<Buffer> {
     if (end <= start) return Buffer.alloc(0);
-    const b = Buffer.from(await (await this.ranged(asset, start, end)).arrayBuffer());
-    if (b.length !== end - start) throw new Error(`${asset.name}: read ${b.length} bytes, expected ${end - start}`);
-    return b;
+    return this.ranged(asset, start, end, async (res) => {
+      const b = Buffer.from(await res.arrayBuffer());
+      if (b.length !== end - start) throw new Error(`read ${b.length} bytes, expected ${end - start}`);
+      return b;
+    });
   }
 
   async download(asset: Asset, file: string, start = 0, end = asset.size): Promise<void> {
     if (end <= start) return void (await pipeline(Readable.from([]), createWriteStream(file)));
-    const res = await this.ranged(asset, start, end);
-    await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream), createWriteStream(file));
-    if (statSync(file).size !== end - start) throw new Error(`${asset.name}: downloaded ${statSync(file).size} bytes, expected ${end - start}`);
+    await this.ranged(asset, start, end, async (res) => {
+      await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream), createWriteStream(file));
+      if (statSync(file).size !== end - start) throw new Error(`downloaded ${statSync(file).size} bytes, expected ${end - start}`);
+    });
   }
 
   private uploads: string | undefined;
@@ -186,8 +197,12 @@ export class GithubRemote implements Remote {
         await sleep(2000 * 2 ** attempt);
         // A failed upload can leave an asset of that name behind, which would refuse the retry.
         // Only this generation's own names reach here (state-<stamp>.segNN, state-<stamp>.json), never an older asset.
-        const left = (await this.all()).find((a) => a.name === name);
-        if (left) await this.call(`/repos/${this.repo}/releases/assets/${left.id}`, { method: "DELETE" });
+        // Best effort: a cleanup that fails (GitHub answering 500s) leaves the retries to the upload, which ends with
+        // its own error; a leftover it missed fails that retry and is looked for again before the next.
+        try {
+          const left = (await this.all()).find((a) => a.name === name);
+          if (left) await this.call(`/repos/${this.repo}/releases/assets/${left.id}`, { method: "DELETE" });
+        } catch {}
       }
     }
   }
