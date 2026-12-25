@@ -28,6 +28,8 @@ for var in $(compgen -e | grep '^SCAN_' || true); do
   [ ${#val} -ge 12 ] || continue
   if grep -rqF -- "$val" "$OUT"; then echo "refused: an output contains the value of ${var#SCAN_}" >&2; exit 1; fi
 done
+# Checked outputs only: agents.yml uploads this copy if anything below fails, so the work can be applied by hand.
+cp -R "$OUT" "$RUNNER_TEMP/salvage"
 
 cd "$WORK"
 start=$(git rev-parse HEAD)

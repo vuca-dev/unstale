@@ -8,21 +8,24 @@
 # Eight hours apart from Tuesday, when the owner's usage allowance resets. Scheduled runs start on AGENTS_FROM.
 # Shared rules (untrusted input, evals and their budget, outputs, the log): .github/agents/common.md.
 #
-#   weekly run:    gate -> work -> publish
+#   weekly run:    gate -> credentials -> work -> publish
 #   review round:  a review bot's review on an agent PR -> relay -> (dispatch on main) gate (its unanswered findings)
 #                  -> work -> publish
 #
-# gate (no model): skips the lane when nothing it watches changed since its last run or its previous PR is still open
-# (.github/scripts/agents/gate.sh), and collects the week's observations with the Cloudflare token
+# gate (no model): skips the lane when nothing it watches changed since its last run (published or not) or its
+# previous PR is still open (.github/scripts/agents/gate.sh), and collects the week's observations with the Cloudflare token
 # (observe.sh), or a round's findings from the review bots and the owner only (review-input.sh).
 # work (the model): read-only token, no write credential, no Cloudflare or signing secrets, and a tool allowlist
 # (ALLOWED_TOOLS: files, builds, tests, git without push, read-only gh; no web fetch, no curl), with the OAuth token
 # scrubbed from the commands it runs and no project settings or hooks loaded; commits locally and
 # leaves patches, PR text, replies and its log as an artifact. It holds no model provider key: an eval that
 # needs model calls is left for a local run.
-# publish (no model, no code from the agent's branch): the only job with AGENT_GH_TOKEN; refuses changes to .github/
-# and outputs that contain a secret, then pushes, opens the PR or posts the replies, and saves the log to the
-# agent-memory branch (publish.sh). The agent never holds a token that could push to main or create a release tag.
+# credentials (no model, no checkout): fails the run before the model when AGENT_GH_TOKEN is refused or cannot push,
+# and warns two weeks before it expires.
+# publish (no model, no code from the agent's branch): the only job that uses AGENT_GH_TOKEN to write; refuses changes
+# to .github/ and outputs that contain a secret, then pushes, opens the PR or posts the replies, and saves the log to
+# the agent-memory branch (publish.sh). If it fails after the secret check, the outputs stay 30 days as the
+# agent-unpublished artifact. The agent never holds a token that could push to main or create a release tag.
 #
 # Who can start it: the schedule; workflow_dispatch by the owner only; review rounds only for a review by a bot in
 # REVIEW_BOTS on an open PR from an agent/ branch of this repository authored by the owner. A review event runs only
@@ -31,7 +34,9 @@
 # reviews or comments never start a job or reach the agent. Rounds stop after ROUND_MAX pushes. Nothing is merged.
 #
 # Secrets: CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`), AGENT_GH_TOKEN (fine-grained, this repository only:
-# contents and pull requests read/write), CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (read for analytics).
+# contents and pull requests read/write; github.com/settings/personal-access-tokens/new?name=unstale-agents&target_name=vuca-dev&expires_in=366&contents=write&pull_requests=write
+# then pick this repository), CLOUDFLARE_API_TOKEN and
+# CLOUDFLARE_ACCOUNT_ID (read for analytics).
 # Branches agent-memory and agent/** are limited to admins by repository rulesets.
 name: agents
 
@@ -226,8 +231,37 @@ jobs:
           path: ${{ runner.temp }}/in
           retention-days: 1
 
-  work:
+  credentials:
+    # Before the model runs, as publish would discard its work: AGENT_GH_TOKEN is accepted and can push. No checkout
+    # and no repository code; the token is used only for read-only HTTP requests.
     needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: AGENT_GH_TOKEN
+        env:
+          TOKEN: ${{ secrets.AGENT_GH_TOKEN }}
+        run: |
+          fail() { echo "::error::AGENT_GH_TOKEN $1. Replace it (Secrets, above) before the agent runs."; exit 1; }
+          [ -n "$TOKEN" ] || fail "is not set"
+          code=$(curl -sS -o /dev/null -D "$RUNNER_TEMP/headers" -w '%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY")
+          [ "$code" = "200" ] || fail "was refused (HTTP $code): expired, revoked or without access to this repository"
+          # The receive-pack advertisement is what `git push` asks for first: it needs contents write.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -u "x-access-token:$TOKEN" \
+            "https://github.com/$GITHUB_REPOSITORY.git/info/refs?service=git-receive-pack")
+          [ "$code" = "200" ] || fail "cannot push (HTTP $code): it needs contents read/write on this repository"
+          expires=$(grep -i '^github-authentication-token-expiration:' "$RUNNER_TEMP/headers" | cut -d' ' -f2- | tr -d '\r' || true)
+          if [ -z "$expires" ]; then echo "AGENT_GH_TOKEN does not expire"; exit 0; fi
+          days=$(( ($(date -ud "$expires" +%s) - $(date -u +%s)) / 86400 ))
+          echo "AGENT_GH_TOKEN expires $expires (in $days days)"
+          [ "$days" -ge 14 ] || echo "::warning::AGENT_GH_TOKEN expires in $days days ($expires)"
+
+  work:
+    name: work (${{ needs.gate.outputs.lane }} ${{ needs.gate.outputs.mode }})
+    needs: [gate, credentials]
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -369,3 +403,11 @@ jobs:
         run: |
           OUT="$RUNNER_TEMP/out" WORK="$GITHUB_WORKSPACE/work" TRUSTED="$GITHUB_WORKSPACE/trusted/.github/scripts/agents" \
             REVIEW_FILE="$RUNNER_TEMP/in/review.json" bash "$GITHUB_WORKSPACE/trusted/.github/scripts/agents/publish.sh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Present only once publish.sh passed its secret check: patches, PR text and log to apply by hand.
+        if: failure()
+        with:
+          name: agent-unpublished
+          path: ${{ runner.temp }}/salvage
+          retention-days: 30
+          if-no-files-found: ignore
