@@ -3,10 +3,10 @@
 // labelling, matching and publishing as release notes. Sections without a version are held (counted, never published)
 // until the version-unknown schema decision. A dry run renders the notes and makes no model calls.
 import { join } from "node:path";
-import type { DocsNote } from "../pipeline/extract.ts";
+import type { DocsNote } from "../pipeline/notes.ts";
 import type { GuideNote } from "../pipeline/fetch.ts";
 import type { HttpClient } from "../collector/http.ts";
-import { markRecorded, recordNotesLocked } from "../pipeline/events.ts";
+import { markRecorded, recordNotes } from "../pipeline/events.ts";
 import { withTechLock } from "../pipeline/lock.ts";
 import { readJson, writeAtomic } from "../pipeline/util.ts";
 import { TECHNOLOGIES, type Technology } from "../pipeline/technologies.ts";
@@ -54,13 +54,15 @@ export interface PlanOptions {
 export const PLAN_DEFAULTS: Required<PlanOptions> = { context: "block", words: true, skip: new Set<EditKind>(["format", "link", "renumber", "typo"]), guideKind: "upgrade_guide" };
 
 const ledgerPath = (tech: string) => join(docsDir(tech), "extracted.json");
+/** Docs events whose notes are recorded as change events: not planned again, and not marked processed (no record was
+ * made from them; a client's own steps read them). */
+const recordedPath = (tech: string) => join(docsDir(tech), "recorded.json");
 
 /**
  * The docs pass's limits. A site larger than the page budget is covered over several passes (least recently checked
- * first); notes beyond the note budget wait for the next run, guides first. `freshMs` is the old daily cadence, still
- * used when a release cannot be read (fail open).
+ * first). `freshMs` is the old daily cadence, still used when a release cannot be read (fail open).
  */
-export const DOCS_PASS = { freshMs: 20 * 3600 * 1000, pages: 3000, notes: 40 };
+export const DOCS_PASS = { freshMs: 20 * 3600 * 1000, pages: 3000 };
 
 const days = (v: string | undefined, fallback: number) => {
   const n = Number(v);
@@ -205,10 +207,10 @@ export function completeEvents(notes: readonly PlannedNote[], failed: ReadonlySe
   return [...attempted].filter((e) => !failed.has(e) && !pending.has(e));
 }
 
-/** Notes for the events not yet extracted, upgrade guides first (release priority). */
+/** Notes for the events not yet extracted or recorded, upgrade guides first (release priority). */
 export async function plan(tech: string, options: PlanOptions = {}): Promise<Plan> {
   const o = { ...PLAN_DEFAULTS, ...options };
-  const done = readJson<Record<string, string>>(ledgerPath(tech)) ?? {};
+  const done = { ...readJson<Record<string, string>>(recordedPath(tech)), ...readJson<Record<string, string>>(ledgerPath(tech)) };
   const out: Plan = { notes: [], held: {}, trivial: {}, skipped: 0, settled: [] };
   const events = readEvents(tech).filter((e) => e.sections?.length && !done[e.key]);
   const rank = (e: DocsEvent) => (e.sections!.some((s) => s.attribution.by === "guide") ? 0 : 1);
@@ -261,37 +263,22 @@ export async function plan(tech: string, options: PlanOptions = {}): Promise<Pla
 }
 
 /**
- * Extract planned notes one at a time through the onboarding synthesis (model calls), at most `limit`, and record each
- * event once all its notes succeed. The pipeline batches the same notes with its releases instead (pipeline.ts).
+ * Records the planned docs notes as change events (events.ts), and ledgers their events as recorded and the events with
+ * nothing to read as settled, so neither is planned again. No model call: a client's own steps read the events. Returns the notes recorded.
  */
-export async function extract(
-  tech: string | Technology,
-  limit = Infinity,
-  log: (s: string) => void = () => {},
-  admit?: (noteText: string) => boolean,
-): Promise<{ notes: number; records?: number; stopped?: boolean }> {
+export async function recordPlanned(tech: string | Technology): Promise<{ notes: number; held: number }> {
   const t = typeof tech === "string" ? TECHNOLOGIES[tech] : tech;
-  if (!t) throw new Error(`extraction needs a catalog technology; ${String(tech)} is not one`);
-  const { synthesize } = await import("../onboarding/synthesis.ts"); // loads the classifier only when extracting
-  const p = await plan(t.id);
-  // Change events for every planned note, extracted in this batch or not (events.ts).
-  await recordNotesLocked(t, "docs", p.notes.map((n) => n.note));
-  // `admit` sees each note's text before its model calls (the budget charges measured volume, not an estimate); a
-  // refusal stops the batch there, and the notes not reached stay planned for the next run.
-  let batch = p.notes.slice(0, limit);
-  const stop = admit ? batch.findIndex(({ note }) => !admit(note.notes)) : -1;
-  if (stop >= 0) batch = batch.slice(0, stop);
-  let records: number | undefined;
-  const failed = new Set<string>();
-  for (const { event, note } of batch) {
-    try {
-      records = await synthesize(t, note);
-      log(`${note.url} → ${note.version}: ${records} active records`);
-    } catch (e) {
-      failed.add(event);
-      log(`${note.url}: ${(e as Error).message}`);
-    }
-  }
-  markExtracted(t.id, [...completeEvents(batch, failed, p.notes), ...p.settled]);
-  return { notes: batch.length - [...batch].filter((x) => failed.has(x.event)).length, ...(records !== undefined ? { records } : {}), ...(stop >= 0 ? { stopped: true } : {}) };
+  if (!t) throw new Error(`docs notes need a catalog technology; ${String(tech)} is not one`);
+  // Planning, the change events and both ledgers under one hold of the technology's lock: no other writer's events are
+  // lost between the read and the write.
+  return withTechLock(t.id, "docs", async () => {
+    const p = await plan(t.id);
+    recordNotes(t, "docs", p.notes.map((n) => n.note));
+    markExtracted(t.id, p.settled);
+    const recorded = readJson<Record<string, string>>(recordedPath(t.id)) ?? {};
+    const at = new Date().toISOString();
+    for (const n of p.notes) recorded[n.event] ??= at;
+    if (p.notes.length) writeAtomic(recordedPath(t.id), JSON.stringify(recorded, null, 1) + "\n");
+    return { notes: p.notes.length, held: Object.values(p.held).reduce((a, b) => a + b, 0) };
+  });
 }

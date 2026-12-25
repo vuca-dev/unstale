@@ -27,4 +27,5 @@ WS1–WS6, WS9 and WS10 merged and verified; WS8 reviewed. The release turns the
 - [ ] New clients on every supported provider produce records for a fresh repo end to end.
 
 ## Risks and rollback
-Rollback for day 20: lower `min_client` and re-enable central's model steps; both are configuration.
+Rollback for day 20: lower `min_client` (`central/src/pipeline/publish.ts`) and revert the change that took central's
+model steps out; the model modules stay in the tree, and no entry point loads them (`central/test/no-model-calls.test.ts`).

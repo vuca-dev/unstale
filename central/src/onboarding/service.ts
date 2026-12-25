@@ -4,10 +4,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { HttpClient, DEFAULT_HTTP, FetchFailure, serverWait } from "../collector/http.ts";
 import { ExtractFailure } from "../collector/extract.ts";
-import { ClassifierError } from "../pipeline/classify/adapter.ts";
-import { HttpError } from "../pipeline/llm.ts";
 import { latestVersion } from "../docs/monitor.ts";
-import { dailyPass, DOCS_PASS, extract, lastPass, markDocsProcessed } from "../docs/extract.ts";
+import { dailyPass, lastPass, markDocsProcessed, recordPlanned } from "../docs/extract.ts";
 import {
   discoverTechnology,
   DISCOVERY_VERSION,
@@ -19,11 +17,10 @@ import {
   type PublicTechnology,
 } from "./discovery.ts";
 import { catalogDir, centralDir } from "../pipeline/paths.ts";
-import { advisoryReleases, fetchGuides, fetchReleases, foreignGuides, type GuideNote, type ReleaseNote } from "../pipeline/fetch.ts";
+import { advisoryReleases, fetchGuides, fetchReleases, foreignGuides, type ReleaseNote } from "../pipeline/fetch.ts";
 import { logUsage, readJson, sha256, withUsagePhase, writeAtomic } from "../pipeline/util.ts";
 import { reconcileLinkedEvidence, reconcileSources } from "./source-quality.ts";
-import { synthesize } from "./synthesis.ts";
-import { mergeChunkDuplicates, mergeSplitRecords } from "../pipeline/match.ts";
+import { mergeSplitRecords } from "../pipeline/match.ts";
 import { publishTechnology } from "../pipeline/publish.ts";
 import { eventsChanged, markProcessed, markRecorded, recordNotes } from "../pipeline/events.ts";
 import { typeStubDeprecations } from "../pipeline/type-stubs.ts";
@@ -31,20 +28,12 @@ import { JOB_FILE, servedIndex } from "../pipeline/export.ts";
 import { loadStore, retractForeignGuideRecords, saveStore } from "../pipeline/store.ts";
 import { advisoryStage } from "../pipeline/advisories.ts";
 import { LockTimeout, withTechLock, withTechLockSync } from "../pipeline/lock.ts";
-import { makeClassifier } from "../pipeline/pipeline.ts";
 import { admit, signals, THRESHOLDS, weeklyDownloads, withLifecycle, type Verdict } from "../pipeline/admission.ts";
-import { AddressLimiter, DailyBudget, Voters, clientAddress, limitsFromEnv, nextPeriod, noteTokens, quarterKey, type Hold, type Limits, type Refusal } from "./limits.ts";
+import { AddressLimiter, DailyBudget, Voters, clientAddress, limitsFromEnv, nextPeriod, quarterKey, type Hold, type Limits, type Refusal } from "./limits.ts";
 import { deprecationOf, publishDeprecation } from "./notices.ts";
 import { npmPurl } from "../pipeline/ecosystems.ts";
 import { clockText, startsAt, type Line, type Rates } from "./eta.ts";
 import { PUBLISH_MS } from "./progress.ts";
-let classifier: ReturnType<typeof makeClassifier> | undefined;
-const advisoryClassifier = () => (classifier ??= makeClassifier());
-/** The judge of the token-free first pass: never asked (no notes are read, so nothing is judged), and refusing if it
- * were, so the pass can never spend a model call. */
-const noModel = async (): Promise<never> => {
-  throw new Error("the advisories first pass makes no model call");
-};
 import { TECHNOLOGIES, type Technology } from "../pipeline/technologies.ts";
 // Docs requests in flight across all jobs; at most two per host, so more jobs at once never press one site harder.
 const docsHttp = new HttpClient({ ...DEFAULT_HTTP, concurrency: Number(process.env.UNSTALE_DOCS_CONCURRENCY ?? 16) || 16, perHost: 2 });
@@ -1085,12 +1074,6 @@ export class CoverageService {
       });
     return "started";
   }
-  /** Back of its tier: a job that yields goes behind jobs of equal demand. */
-  private requeue(job: Job, stage: string) {
-    this.save(job, "queued", stage);
-    this.jobs.delete(job.purl);
-    this.jobs.set(job.purl, job);
-  }
   /** Another admitted package of the same repository whose recent release tags are this one's: one technology. */
   private streamHost(job: Job, repo: string): Job | undefined {
     for (const other of this.jobs.values())
@@ -1225,10 +1208,7 @@ export class CoverageService {
     if (index.length)
       await withTechLock(tech.id, "onboarding", async () => {
         const store = loadStore(tech.id);
-        // No release's notes are read yet (a first pass precedes every slice), whatever the store holds: nothing is
-        // judged, so no model call is possible.
-        const unread = new Set(index.map((n) => n.version));
-        const r = await advisoryStage(tech, store, index, noModel, { unread, apis: false });
+        const r = await advisoryStage(tech, store, index);
         if (!r) return;
         checked = true;
         saveStore(store);
@@ -1338,74 +1318,14 @@ export class CoverageService {
       if (corrected || eventsChanged(tech.id))
         publishTechnology(loadStore(tech.id), releases.checked, catalogDir());
     });
-    const notes = [...releases.notes].reverse();
-    job.releases_total = notes.length;
-    job.completed = (job.completed ?? []).filter((k) =>
-      k.endsWith(":audience-v1"),
-    );
-    job.releases_done = job.completed.length;
-    let batch = 0;
-    const docsDue =
-      !job.docs_checked ||
-      Date.parse(job.docs_checked) < Date.now() - DOCS_PASS.freshMs;
-    const doDocs =
-      docsDue &&
-      (job.next_task === "docs" || job.releases_done === notes.length);
-    const quarter = quarterKey();
-    if (job.quarter?.key !== quarter) job.quarter = { key: quarter, tokens: 0 };
-    const cap = this.limits.techQuarterTokens;
-    // A release check past the cap (`checkOnly`) makes no model call: no note, docs page or guide is extracted and no
-    // advisory or duplicate is judged; it reads, records the change events and publishes, and what is left stays
-    // planned for the technology's tier 2 slices.
-    const check = !!this.slices.get(job.purl)?.check;
-    if (!doDocs && !check)
-      for (const note of notes) {
-        const key = `${note.tag}:${note.snapshot}:audience-v1`;
-        if (job.completed.includes(key)) continue;
-        const cost = noteTokens(note.notes);
-        // Past its quarterly cap a technology's remaining notes wait behind every other technology (tier 2), so one
-        // verbose changelog cannot take the period's budget; the first note of a quarter always passes.
-        if (job.overflow !== quarter && cap > 0 && job.quarter.tokens > 0 && job.quarter.tokens + cost > cap) {
-          job.overflow = quarter;
-          break;
-        }
-        const refused = this.budget.spend(cost);
-        if (refused) {
-          this.heldBack("tokens");
-          this.requeue(job, `${job.records} records so far; coverage budget for this ${this.limits.period} spent; continues after ${day(Date.now() + refused.retryAfter * 1000)}`);
-          return;
-        }
-        job.quarter.tokens += cost;
-        this.save(
-          job,
-          job.records ? "partial" : "analyzing",
-          `Analyzing official release ${note.version} (${job.completed.length}/${notes.length})`,
-        );
-        job.records = await synthesize(tech, note);
-        job.completed.push(key);
-        job.releases_done = job.completed.length;
-        this.save(
-          job,
-          "partial",
-          `${job.records} source-backed records so far; continuing history`,
-        );
-        if (++batch >= 3 && (job.completed.length < notes.length || docsDue)) {
-          job.next_task = "docs";
-          this.save(
-            job,
-            "queued",
-            `${job.records} records so far; more history queued`,
-          );
-          this.jobs.delete(job.purl);
-          this.jobs.set(job.purl, job);
-          return;
-        }
-      }
-    stage("extraction_ms");
-    // The advisories stage (OSV, resolved against the release index, attached to the records of their fix), like any
-    // other stage: a new technology gets advisories with no manual step. Fails open (advisories.ts). Notes not read yet
-    // are named, so an advisory fixed only there is not judged before they are; a technology with no release notes
-    // resolves against its registry's versions.
+    // Central makes no model calls: release notes, docs changes and upgrade guides are published as change events, and
+    // a client's own steps read them. The records already in the store stay published and are kept up to date by
+    // deterministic steps only.
+    // Every release note read is published as a change event: the history is complete for the client.
+    job.releases_total = releases.notes.length;
+    job.releases_done = releases.notes.length;
+    // The advisories stage (OSV, resolved against the release index): an advisory is attached by id to the records that
+    // name it, else published as a record of its own. Fails open (advisories.ts).
     const index = this.advisories ? await advisoryReleases(tech, releases.notes) : [];
     await withTechLock(tech.id, "onboarding", async () => {
       const store = loadStore(tech.id);
@@ -1417,38 +1337,30 @@ export class CoverageService {
       }
       // Records cut from one release-note item (one per API it names, same quote, summary and labels) become one.
       const split = mergeSplitRecords(store);
-      // The same change in two parts of one release body, ingested before retrieval compared them: judged once each.
-      const judged = check ? [] : await mergeChunkDuplicates(store, tech.name, (st, q) => advisoryClassifier().classify(st, q));
-      const chunks = judged.filter((j) => j.outcome === "same").length;
-      if (split.length || chunks) console.error(`coverage: ${logName(job)}: ${split.length} records cut from the same release-note item and ${chunks} from another part of the same release notes merged`);
-      if (split.length || judged.length) saveStore(store);
-      // Merged records are stubs now: the job counts active ones.
-      if (split.length || chunks) job.records = Object.values(store.records).filter((r) => r.status === "active").length;
+      if (split.length) {
+        console.error(`coverage: ${logName(job)}: ${split.length} records cut from the same release-note item merged`);
+        saveStore(store);
+      }
       // Deprecations the technology's type stubs state in their declarations (registry and tarball reads, no model).
       const typed = await typeStubDeprecations(tech, store);
       if (typed.length) {
-        job.records = Object.values(store.records).filter((r) => r.status === "active").length;
         console.error(`coverage: ${logName(job)}: ${typed.length} deprecations from its type stubs' declarations`);
         saveStore(store);
       }
-      if (index.length && !check) {
+      if (index.length) {
         this.save(job, "partial", "Checking security advisories");
-        const read = new Set(job.completed ?? []);
-        const unread = new Set(releases.notes.filter((n) => !read.has(`${n.tag}:${n.snapshot}:audience-v1`)).map((n) => n.version));
         // A new version the registry poll saw asks OSV again for the technology's packages (once: a query cached since
         // the detection is fresh); the other caches keep their windows.
-        const r = await advisoryStage(tech, store, index, (st, q) =>
-          advisoryClassifier().classify(st, q),
-        { unread, ...(job.change_detected ? { since: job.change_detected } : {}) });
+        const r = await advisoryStage(tech, store, index, job.change_detected ? { since: job.change_detected } : {});
         if (r) saveStore(store);
       }
+      // Merged records are stubs: the job counts active ones.
+      job.records = Object.values(store.records).filter((r) => r.status === "active").length;
       publishTechnology(store, releases.checked, catalogDir());
     });
     stage("advisories_ms");
-    // The docs module: the daily pass over the technology's official docs, then extraction of the changes that name
-    // their version. A first pass is a baseline: nothing is extracted from it. The crawl makes no model call; each
-    // planned docs note is charged its measured volume before extraction, like a release note, and counts toward the
-    // technology's quarterly tokens.
+    // The docs module: the daily pass over the technology's official docs (no model call), then the changes that name
+    // their version, recorded as change events. A first pass is a baseline.
     this.save(job, "partial", "Checking the official documentation");
     let saved = 0;
     const pass = await dailyPass(tech, {
@@ -1475,59 +1387,20 @@ export class CoverageService {
     }
     // Not due: another worker (the pipeline, for a catalog technology) checked them less than a day ago.
     job.docs_checked = lastPass(tech.id) ?? now();
-    let docsRefused: Refusal | undefined;
-    // A release check records the docs change events and extracts none (`admit` refuses the first note).
-    const extracted = await extract(tech, DOCS_PASS.notes, undefined, (text) => {
-      if (check) return false;
-      const cost = noteTokens(text);
-      docsRefused = this.budget.spend(cost);
-      if (docsRefused) return false;
-      job.quarter!.tokens += cost;
-      return true;
-    });
-    if (extracted.records !== undefined) job.records = extracted.records;
+    await recordPlanned(tech);
     stage("docs_ms");
-    // Upgrade guides (the current and previous major's, as the docs pass found them): with release notes they carry
-    // the history; a removal stated only in a migration guide (MUI v9) is in no release body. Charged like a note.
-    if (!docsRefused) {
-      let guides: GuideNote[] = [];
-      try {
-        guides = await fetchGuides(tech, releases.notes, { http: docsHttp, checked: true });
-        await withTechLock(tech.id, "onboarding", async () => void recordNotes(tech, "guides", guides));
-      } catch (e) {
-        console.error(`coverage: ${logName(job)}: upgrade guides unreadable (${logError(job, e)}); release notes and docs only`);
-      }
-      for (const g of check ? [] : guides) {
-        const key = `${g.keyTag}:audience-v1`;
-        if (job.guides_done?.includes(key)) continue;
-        const cost = noteTokens(g.notes);
-        docsRefused = this.budget.spend(cost);
-        if (docsRefused) break;
-        job.quarter.tokens += cost;
-        this.save(job, "partial", `Analyzing the upgrade guide for ${g.version.split(".")[0]}.x`);
-        job.records = await synthesize(tech, g);
-        job.guides_done = [...(job.guides_done ?? []), key];
-      }
-    }
-    if (docsRefused) {
-      this.heldBack("tokens");
-      this.requeue(job, `${job.records} records so far; coverage budget for this ${this.limits.period} spent; continues after ${day(Date.now() + docsRefused.retryAfter * 1000)}`);
-      return;
-    }
-    if (job.releases_done < job.releases_total) {
-      job.next_task = "history";
-      this.requeue(
-        job,
-        job.overflow === quarter
-          ? `${job.records} records so far; ${job.releases_done}/${job.releases_total} releases; this technology's release-note budget for ${quarter} is used (${job.quarter.tokens} of ${cap} tokens), the rest waits behind other technologies by demand`
-          : `${job.records} records so far; ${job.releases_done}/${job.releases_total} releases, ${job.docs_done}/${job.docs_total} docs; continuing centrally`,
-      );
-      return;
+    // Upgrade guides (the current and previous major's, as the docs pass found them), recorded as change events: a
+    // removal stated only in a migration guide (MUI v9) is in no release body.
+    try {
+      const guides = await fetchGuides(tech, releases.notes, { http: docsHttp, checked: true });
+      await withTechLock(tech.id, "onboarding", async () => void recordNotes(tech, "guides", guides));
+    } catch (e) {
+      console.error(`coverage: ${logName(job)}: upgrade guides unreadable (${logError(job, e)}); release notes and docs only`);
     }
     stage("guides_ms");
     const slice = this.slices.get(job.purl);
     console.error(JSON.stringify({ event: "coverage_stages", technology: tech.id, refresh: refresh || !!job.monitored,
-      check, kept_slot: !!slice?.oldest, ...timings, docs_pass: pass?.reason ?? null, docs_pages: pass?.checked ?? 0, docs_left: pass?.left ?? 0, release_requests: releases.stats.requests, new_releases: releases.stats.newReleases,
+      check: !!slice?.check, kept_slot: !!slice?.oldest, ...timings, docs_pass: pass?.reason ?? null, docs_pages: pass?.checked ?? 0, docs_left: pass?.left ?? 0, release_requests: releases.stats.requests, new_releases: releases.stats.newReleases,
       detection_to_refresh_s: job.change_detected ? Math.round((Date.now() - Date.parse(job.change_detected)) / 1000) : null }));
     job.next_task = "history";
     job.retry_at = new Date(Date.now() + REFRESH_MS).toISOString();
@@ -1560,11 +1433,7 @@ const AUDIENCE = ":audience-v1";
 /** A monitored job's stage. One whose official sources yielded no release or no record says so first: it is a source
  * gap (the client reports it as one), not coverage that found nothing to report. */
 export function monitoringStage(j: Pick<Job, "records" | "releases_total" | "enumeration" | "docs_done" | "docs_total" | "docs_failed">): string {
-  const gap = !j.releases_total
-    ? "source gap: no release notes found in its official sources (GitHub releases or changelog); "
-    : !j.records
-      ? `source gap: no records extracted from ${j.releases_total} release ${j.releases_total === 1 ? "note" : "notes"}; `
-      : "";
+  const gap = !j.releases_total ? "source gap: no release notes found in its official sources (GitHub releases or changelog); " : "";
   return `${gap}${j.records} verified records; ${docsCoverage(j)}`;
 }
 /** The documentation part of a job's coverage line. "Monitored" only when pages were listed and every one checked: a
@@ -1765,9 +1634,7 @@ function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string) 
  * which can carry hosts, redirect targets or addresses. A status in a message is read as `rateLimit` reads 429. */
 export function failureClass(error: unknown): string {
   if (error instanceof FetchFailure) return error.httpStatus !== undefined ? `HTTP ${error.httpStatus}` : error.kind;
-  // Status 0 is the model call's own: no response at all, either its deadline ("no answer within N ms") or the network.
-  if (error instanceof HttpError) return error.status > 0 ? `HTTP ${error.status}` : /^no answer within \d+ ms$/.test(error.message) ? "timeout" : "network";
-  if (error instanceof ClassifierError || error instanceof ExtractFailure) return error.kind;
+  if (error instanceof ExtractFailure) return error.kind;
   if (error instanceof LockTimeout) return "lock timeout";
   const message = String(error instanceof Error ? error.message : error);
   const status = /(?:HTTP |: )([1-5]\d\d)\b/.exec(message);

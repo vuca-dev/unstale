@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { DEFAULT_HTTP, HttpClient } from "../src/collector/http.ts";
 import { attribute, guideCandidate, guideMajor, markerIn } from "../src/docs/attribute.ts";
-import { findNamespaces, listSite, llmsPages, RELEASE_NOTES } from "../src/docs/listing.ts";
-import { extract, nextGate, passDue, plan, DOCS_PASS } from "../src/docs/extract.ts";
+import { findNamespaces, listSite, llmsPages, oversizedLifetimeMs, RELEASE_NOTES } from "../src/docs/listing.ts";
+import { markDocsProcessed, nextGate, passDue, plan, recordPlanned, DOCS_PASS } from "../src/docs/extract.ts";
 import type { Technology } from "../src/pipeline/technologies.ts";
 import { docsDir, readEvents, refresh } from "../src/docs/monitor.ts";
 import { fetchGuides } from "../src/pipeline/fetch.ts";
@@ -343,6 +343,57 @@ describe("listing from the site's links", () => {
   });
 });
 
+describe("sitemaps over the byte cap", () => {
+  let e: TestEnv;
+  let dir: string;
+  let saved: string | undefined;
+  beforeEach(async () => {
+    e = await env();
+    dir = await mkdtemp(join(tmpdir(), "unstale-docs-"));
+    saved = process.env.UNSTALE_CENTRAL_DIR;
+    process.env.UNSTALE_CENTRAL_DIR = dir;
+  });
+  afterEach(async () => {
+    if (saved === undefined) delete process.env.UNSTALE_CENTRAL_DIR;
+    else process.env.UNSTALE_CENTRAL_DIR = saved;
+    await e.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("are read once, by listings at once and later ones, until their lifetime ends; the listing is unchanged", async () => {
+    const hits = new Map<string, number>();
+    const xml = (p: string, body: string) => e.route(p, (_q, r) => { hits.set(p, (hits.get(p) ?? 0) + 1); r.writeHead(200, { "content-type": "application/xml" }).end(body); });
+    const locs = (tag: string, paths: string[]) => `<?xml version="1.0"?><${tag}>${paths.map((p) => `<${tag === "urlset" ? "url" : "sitemap"}><loc>${e.base}${p}</loc></${tag === "urlset" ? "url" : "sitemap"}>`).join("")}</${tag}>`;
+    const docs = ["/docs/a", "/docs/b", "/docs/c", "/docs/d", "/docs/e", "/docs/f"];
+    xml("/sitemap.xml", locs("sitemapindex", ["/big-1.xml", "/small.xml", "/big-2.xml"]));
+    xml("/small.xml", locs("urlset", docs));
+    for (const p of ["/big-1.xml", "/big-2.xml"]) xml(p, locs("urlset", Array.from({ length: 400 }, (_, i) => `/blog/post-${i}`)));
+    const http = new HttpClient({ ...DEFAULT_HTTP, allowHosts: ["127.0.0.1"], retryBaseMs: 10, timeoutMs: 2_000, maxBytes: 4096 });
+    const list = () => listSite(http, new RobotsCache(http), `${e.base}/docs/a`, "/docs");
+    const paths = (l: Awaited<ReturnType<typeof list>>) => [l.method, l.sitemaps, l.pages.map((p) => new URL(p.url).pathname)];
+    const expected = ["sitemap", 2, docs];
+    // Two technologies of one site listing it at once share each read.
+    const [a, b] = await Promise.all([list(), list()]);
+    expect([paths(a), paths(b)]).toEqual([expected, expected]);
+    expect([hits.get("/big-1.xml"), hits.get("/big-2.xml")]).toEqual([1, 1]);
+    const kept = JSON.parse(readFileSync(join(dir, "cache", "oversized-sitemaps.json"), "utf8")) as Record<string, string>;
+    expect(Object.keys(kept).sort()).toEqual([`${e.base}/big-1.xml`, `${e.base}/big-2.xml`]);
+    // A later listing (another cycle) skips them; the sitemap under the cap is read as before.
+    const small = hits.get("/small.xml")!;
+    expect(paths(await list())).toEqual(expected);
+    expect([hits.get("/big-1.xml"), hits.get("/big-2.xml"), hits.get("/small.xml")]).toEqual([1, 1, small + 1]);
+    // Past its lifetime (7 to 14 days) one is read again.
+    const old = new Date(Date.now() - 15 * 86_400_000).toISOString();
+    writeAtomic(join(dir, "cache", "oversized-sitemaps.json"), JSON.stringify({ [`${e.base}/big-1.xml`]: old, [`${e.base}/big-2.xml`]: kept[`${e.base}/big-2.xml`] }));
+    expect(paths(await list())).toEqual(expected);
+    expect([hits.get("/big-1.xml"), hits.get("/big-2.xml")]).toEqual([2, 1]);
+    for (const at of [old, kept[`${e.base}/big-1.xml`]!]) {
+      const ms = oversizedLifetimeMs(`${e.base}/big-1.xml`, at);
+      expect(ms >= 7 * 86_400_000 && ms < 14 * 86_400_000).toBe(true);
+    }
+  });
+});
+
 describe("pass gate", () => {
   const T = Date.parse("2026-10-16T00:00:00Z");
   const day = 86_400_000;
@@ -639,12 +690,11 @@ describe("monitor", () => {
     expect(p.held).toEqual({ unknown: 5 });
     expect(p.settled).toHaveLength(3); // created, deleted and moved: held sections only, so never diffed again
     expect((await plan("t", { context: 3, words: false })).notes[1]!.note.notes).toContain("-timeout defaults to 10 s.");
-    // The budget sees each note's measured text before any model call; a refusal stops there and the notes stay planned.
-    const seen: string[] = [];
-    const refused = await extract({ id: "t", name: "T", components: ["pkg:generic/t"] } as unknown as Technology, Infinity, undefined, (text) => (seen.push(text), false));
-    expect(refused).toMatchObject({ notes: 0, stopped: true });
-    expect(seen).toEqual([p.notes[0]!.note.notes]);
-    expect((await plan("t")).notes).toHaveLength(2);
+    // Recording the notes as change events ledgers their events: a later run does not plan or diff them again, and
+    // they are not marked processed (no record was made from them; the client reads them).
+    expect(await recordPlanned({ id: "t", name: "T", components: ["pkg:generic/t"] } as unknown as Technology)).toEqual({ notes: 2, held: 5 });
+    expect((await plan("t")).notes).toHaveLength(0);
+    expect(markDocsProcessed("t")).toBe(0);
 
     const third = await refresh(src, { http });
     expect(third.events).toEqual({});

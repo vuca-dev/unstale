@@ -34,12 +34,10 @@
 # and is a plain download for a later move to another scheduler. Seeding it from an operator's store: CONTRIBUTING.md.
 #
 # Schedule: every 3 hours (the repository is public, so standard runners are free; a private one pays per minute, so
-# run it daily there). Model calls are cached per record, so a run with no new
-# releases makes none, and the coverage budget (UNSTALE_BUDGET_TOKENS, with each technology's quarterly tokens) bounds
-# what any run can spend and so how fast new technologies drain; there is no daily count of them. The gateway may
-# also start a run early for a new package (`reason: fast-track`, at most FAST_TRACK_PER_DAY a day), but not while the
-# budget is spent (each drain tells the gateway until when), nor while a run is pulling the queue (it takes the
-# package within minutes; the gateway starts the held-back run when that run says it is done).
+# run it daily there). Central makes no model calls: it publishes change events, and inference runs on the client. The
+# gateway may also start a run early for a new package (`reason: fast-track`, at most FAST_TRACK_PER_DAY a day), but not
+# while a budget limit holds work back (each drain tells the gateway until when), nor while a run is pulling the queue
+# (it takes the package within minutes; the gateway starts the held-back run when that run says it is done).
 #
 # 60-day rule: GitHub disables scheduled workflows in a public repository after 60 days without repository
 # activity. This job commits nothing (state lives in release assets), so it does not count as activity. When the
@@ -57,7 +55,7 @@ on:
         required: false
         type: string
       bootstrap:
-        description: "No saved state yet: start from an empty store (full re-ingestion, every model call uncached)"
+        description: "No saved state yet: start from an empty store (full re-ingestion)"
         required: false
         type: boolean
         default: false
@@ -96,10 +94,6 @@ jobs:
       STATE_KEEP: "3"
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }} # state release only; ingestion reads GitHub with INGEST_GITHUB_TOKEN
-      # Extraction and the classifier's fallback use central's default model, gpt-6-luna through the AI gateway (flex
-      # tier). Release-note tokens a UTC day: 2.5M is tens of cents at the measured rate (a pipeline run's 660k input
-      # and 266k output extraction tokens cost $0.11); 250k was spent by 08:00 UTC and left later runs nothing to start.
-      UNSTALE_BUDGET_TOKENS: ${{ vars.UNSTALE_BUDGET_TOKENS || '2500000' }}
       UNSTALE_GATEWAY_URL: ${{ vars.UNSTALE_GATEWAY_URL }}
       # Workers static assets allow 20,000 files per version on the free plan (100,000 paid); the deploy packs what does
       # not fit into at most 4,096 bucket files the gateway reads (gateway/src/pack.ts). The pack fails instead if files
@@ -120,8 +114,6 @@ jobs:
 
       - name: Required secrets are set
         env:
-          JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
-          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GATEWAY_DRAIN_TOKEN: ${{ secrets.GATEWAY_DRAIN_TOKEN }}
@@ -130,7 +122,7 @@ jobs:
           UNSTALE_CATALOG_KEY: ${{ vars.UNSTALE_CATALOG_KEY }}
         run: |
           missing=0
-          for name in JEV_API_KEY AI_GATEWAY_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID GATEWAY_DRAIN_TOKEN UNSTALE_SIGNING_KEY UNSTALE_CATALOG_KEY; do
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID GATEWAY_DRAIN_TOKEN UNSTALE_SIGNING_KEY UNSTALE_CATALOG_KEY; do
             if [ -z "${!name}" ]; then echo "::error title=Missing secret::$name is not set"; missing=1; fi
           done
           if [ -z "$INGEST_GITHUB_TOKEN" ]; then
@@ -204,15 +196,12 @@ jobs:
           du -sh "$UNSTALE_STORE"/* 2>/dev/null || true
 
       # The catalog technologies (pipeline/technologies.ts): release notes, upgrade guides, docs and advisories. On
-      # every run (cached model calls make a run with no new release cost about 20 seconds): a run of any kind may
-      # replace a pending scheduled one.
+      # every run: a run of any kind may replace a pending scheduled one.
       - name: Pipeline
         id: pipeline
         timeout-minutes: 120
         env:
           GITHUB_TOKEN: ${{ secrets.INGEST_GITHUB_TOKEN || github.token }}
-          JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
-          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
           TECH: ${{ inputs.tech }}
         run: npm --prefix central run pipeline -- --refresh ${TECH:+--tech "$TECH"}
 
@@ -231,8 +220,6 @@ jobs:
         timeout-minutes: 190
         env:
           GITHUB_TOKEN: ${{ secrets.INGEST_GITHUB_TOKEN || github.token }}
-          JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
-          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
           UNSTALE_GATEWAY_TOKEN: ${{ secrets.GATEWAY_DRAIN_TOKEN }}
           # Ed25519 private key (PKCS#8 PEM): the root and every index are signed; release clients refuse unsigned ones.
           SECRET_SIGNING_KEY: ${{ secrets.UNSTALE_SIGNING_KEY }}
@@ -247,8 +234,6 @@ jobs:
         if: always() && steps.restore.outcome == 'success'
         run: |
           npm --prefix central run catalog -- usage | tail -c 8000 || true
-          npm --prefix central run catalog -- jev-usage || true
-          npm --prefix central run catalog -- provider-usage vercel || true
           echo "docs stores restored on first use: $(grep -c '] restored docs:' "$RUNNER_TEMP/state-serve.log" || true)"
           echo "technologies restored on first use: $(grep -c '] restored tech:' "$RUNNER_TEMP/state-serve.log" || true)"
 

@@ -51,9 +51,8 @@
 //      edge applies it only where one of them is used.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Classification, Questions } from "./classify/adapter.ts";
+import type { Classification, Questions } from "./classify/questions.ts";
 import type { Labels } from "./classify/labels.ts";
-import { attachAdvisoryApis, packageNamesOf } from "./advisory-apis.ts";
 import { mergeBackports } from "./backports.ts";
 import { canonicalPurl, cargoName, cargoPurl, ecosystemOf, npmName as npmNameOf, npmPurl, pypiPurl, semverOrder, type RegistryPackage } from "./ecosystems.ts";
 import type { Incoming } from "./extract.ts";
@@ -769,7 +768,7 @@ export async function attachAdvisories(
   s: TechStore,
   advisories: Advisory[],
   releases: ReadonlyArray<{ version: string; date: string; url: string }>,
-  judge: (state: Record<string, unknown>, questions: Questions) => Promise<Classification>,
+  judge: ((state: Record<string, unknown>, questions: Questions) => Promise<Classification>) | undefined,
   foreign?: ForeignCheck,
   sections?: { packages: readonly RegistryPackage[]; dependencies: ForeignCheck["dependencies"] },
   unread: ReadonlySet<string> = new Set(),
@@ -853,6 +852,8 @@ export async function attachAdvisories(
   // A fixed version whose notes are not read yet has nothing to be judged against: no request (the token-free first
   // pass makes no model call).
   const judgeFix = async (a: Advisory, fixes: Array<{ line: string; version: string; date: string }>, except?: StoredRecord): Promise<StoredRecord | undefined> => {
+    // No judge (central's stage: central makes no model calls): nothing is judged.
+    if (!judge) return undefined;
     for (const fix of fixes) {
       if (unread.has(fix.version)) continue;
       const inc = advisoryIncoming(t, a, fix);
@@ -914,7 +915,7 @@ export async function attachAdvisories(
     const allRead = !fixes.some((f) => unread.has(f.version));
     let matched: StoredRecord | undefined;
     for (const r of sticky.filter((x) => basisOf(x, a.id) === "early")) {
-      if (!allRead) continue;
+      if (!allRead || !judge) continue;
       const m = advisoryOnly(r) ? await judgeFix(a, fixes, r) : undefined;
       if (m) {
         link(m, a, fixes, "judged");
@@ -1375,18 +1376,15 @@ export async function relabelOtherPackage(
 
 /**
  * The advisories stage for one technology: fetch (OSV, cached), resolve, attach. The caller holds the technology's
- * lock and saves and publishes the store. `unread`: release versions whose notes are listed but not read yet (history
- * still being extracted, or the token-free first pass before any): an advisory fixed only there is never judged (no
- * model call) and gets a record of its own, which is judged against those notes once they are read (step 6). A source
- * that cannot be read fails open: the store is left as it is and
- * the reason is logged (the records already published stay; the edge says nothing new).
+ * lock and saves and publishes the store. Central makes no model calls, so nothing is judged: an advisory is attached
+ * to the records that name it by id, else published as a record of its own. A source that cannot be read fails open:
+ * the store is left as it is and the reason is logged (the records already published stay; the edge says nothing new).
  */
 export async function advisoryStage(
   t: Technology,
   s: TechStore,
   releases: ReadonlyArray<{ version: string; date: string; url: string }>,
-  judge: (state: Record<string, unknown>, questions: Questions) => Promise<Classification>,
-  opts: { refresh?: boolean; offline?: boolean; unread?: ReadonlySet<string>; apis?: boolean; since?: string } = {},
+  opts: { refresh?: boolean; offline?: boolean; since?: string } = {},
 ): Promise<AttachReport | undefined> {
   // The release index and its derived lines first (lines.ts): the attachment and the releases below use them.
   s.releaseIndex = buildIndex(releases);
@@ -1410,7 +1408,7 @@ export async function advisoryStage(
     s,
     advisories,
     releases,
-    judge,
+    undefined,
     complete ? { packages, lookup: (id) => advisoryPackages(t, id, opts), dependencies: (component, version) => releaseDependencies(t, component, version, opts) } : undefined,
     await (async () => {
       // Step 11 reads release-notes headings: with no such record (a first pass) the registry is not asked.
@@ -1418,13 +1416,6 @@ export async function advisoryStage(
       const packages = await repositoryPackages(t, opts);
       return packages && { packages, dependencies: (component: string, version: string) => releaseDependencies(t, component, version, opts) };
     })(),
-    opts.unread,
   );
-  // Each advisory's affected APIs (one cached extraction-model call per advisory; `apis: false`, the token-free first
-  // pass, makes none and leaves the stored ones).
-  if (opts.apis !== false) {
-    const a = await attachAdvisoryApis(s, advisories, packageNamesOf([...t.components, ...packages]), await osvTexts(t), (id) => aliasDetails(t, id, opts));
-    report.apis = { named: a.named, records: a.records };
-  }
   return report;
 }

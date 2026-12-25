@@ -7,8 +7,11 @@
 // listing itself (a path segment whose pages mirror unprefixed pages, or that has sibling namespaces), not from a
 // hand-kept list. Hosts compare without `www.`, and a site whose entry page redirects to another host is listed on
 // that host.
+import { join } from "node:path";
 import { decode } from "../collector/decode.ts";
 import { DEFAULT_HEADERS, FetchFailure, type HttpClient } from "../collector/http.ts";
+import { centralDir } from "../pipeline/paths.ts";
+import { readJson, sha256, writeAtomic } from "../pipeline/util.ts";
 import type { RobotsCache } from "./robots.ts";
 
 export interface ListedPage {
@@ -83,7 +86,47 @@ async function fetchText(http: HttpClient, url: string, accept: string, hop?: (n
     throw e;
   }
 }
-const text = async (http: HttpClient, url: string, accept: string) => (await fetchText(http, url, accept))?.text;
+// Sitemaps over the HTTP client's byte cap. Such a sitemap is read to the cap and then dropped, and every listing of
+// its site read it again: docs.cloud.google.com names 80, each over 20 MiB, about 26 s apiece on the runner, so one
+// listing spent ~20 minutes on them, longer than a drain cycle (the slices stopped unfinished cycle after cycle, run
+// 51101152359, were Google Cloud packages). One found too large is kept in the store (`central/cache`, saved with the state) and not read again for 7
+// days plus up to 7 more, by the hash of its URL and the time it was found (so a site's sitemaps, found together, come
+// due apart); then it is read again, in case the site split it. It names no page either way, so a listing is as before.
+const OVERSIZED_MIN_MS = 7 * 24 * 3600_000;
+const OVERSIZED_SPREAD_MS = 7 * 24 * 3600_000;
+const oversizedPath = () => join(centralDir(), "cache", "oversized-sitemaps.json");
+export function oversizedLifetimeMs(url: string, found: string): number {
+  return OVERSIZED_MIN_MS + Math.floor((parseInt(sha256(`${url}\n${found}`).slice(0, 8), 16) / 0x1_0000_0000) * OVERSIZED_SPREAD_MS);
+}
+function oversized(url: string, now = Date.now()): boolean {
+  const found = readJson<Record<string, string>>(oversizedPath())?.[url];
+  return !!found && now - Date.parse(found) < oversizedLifetimeMs(url, found);
+}
+function keepOversized(url: string) {
+  const kept = readJson<Record<string, string>>(oversizedPath()) ?? {};
+  const now = Date.now();
+  for (const [u, at] of Object.entries(kept)) if (now - Date.parse(at) >= oversizedLifetimeMs(u, at)) delete kept[u];
+  kept[url] = new Date(now).toISOString();
+  writeAtomic(oversizedPath(), JSON.stringify(kept, null, 1) + "\n");
+}
+/** Sitemaps being read now, so listings of one site at once (a site's technologies in one drain) share each read. */
+const reading = new Map<string, Promise<string | undefined>>();
+function sitemapText(http: HttpClient, url: string): Promise<string | undefined> {
+  if (oversized(url)) return Promise.resolve(undefined);
+  let r = reading.get(url);
+  if (!r) {
+    r = http.get(url, { ...DEFAULT_HEADERS, accept: "application/xml, text/xml;q=0.9" })
+      .then((res) => decode(res.body, res.headers.get("content-type")))
+      .catch((e) => {
+        if (!(e instanceof FetchFailure)) throw e;
+        if (e.kind === "too_large") keepOversized(url);
+        return undefined;
+      })
+      .finally(() => reading.delete(url));
+    reading.set(url, r);
+  }
+  return r;
+}
 
 /**
  * Pages named by llms.txt; a `.md` link is a copy of the page at the URL without it. Links may be absolute or relative
@@ -129,7 +172,7 @@ export async function listSite(http: HttpClient, robots: RobotsCache, site: stri
     }
     seen.add(s);
     if (bare(new URL(s).hostname) !== bare(host)) continue;
-    const body = await text(http, s, "application/xml, text/xml;q=0.9");
+    const body = await sitemapText(http, s);
     if (!body || !/<(urlset|sitemapindex)[\s>]/.test(body)) continue;
     sitemaps++;
     const locs = [...body.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)].map((m) => m[1]!.replaceAll("&amp;", "&"));

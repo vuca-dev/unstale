@@ -1,7 +1,7 @@
 // The coverage service publishes a new package's change events before any extraction: when a new package's first run
 // reaches its first note's extraction, the release notes' events are already in the catalog and no model has been
 // called. Every request is stubbed, so nothing can reach a model.
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -25,12 +25,10 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-test("a new package's change events are published by its first run, with no model call", async () => {
+test("a new package's run publishes its change events and makes no model call", async () => {
   const discovery = await import("../src/onboarding/discovery.ts");
   const fetching = await import("../src/pipeline/fetch.ts");
-  const synthesis = await import("../src/onboarding/synthesis.ts");
   const docs = await import("../src/docs/extract.ts");
-  const llm = await import("../src/pipeline/llm.ts");
   const t = {
     discovery_version: 1,
     purl: "pkg:npm/example",
@@ -58,15 +56,6 @@ test("a new package's change events are published by its first run, with no mode
   });
   vi.spyOn(fetching, "fetchGuides").mockResolvedValue([]);
   vi.spyOn(docs, "dailyPass").mockResolvedValue(undefined);
-  // Every model path: extraction and labelling (llm.ts), and the record pipeline behind them (synthesis.ts), which
-  // here only takes note of what the catalog held when extraction was first reached.
-  const model = vi.spyOn(llm, "extractLlm");
-  let atFirstExtraction: { index: string | undefined; modelCalls: number; asked: string[] } | undefined;
-  const synth = vi.spyOn(synthesis, "synthesize").mockImplementation(async () => {
-    const file = join(catalogDir(), "v1", "tech", "example.json");
-    atFirstExtraction ??= { index: existsSync(file) ? readFileSync(file, "utf8") : undefined, modelCalls: model.mock.calls.length, asked: [...asked] };
-    return 0;
-  });
   // Any request leaving the process, answered here (the advisories database with none).
   const asked: string[] = [];
   vi.stubGlobal("fetch", async (url: string | URL) => {
@@ -78,9 +67,8 @@ test("a new package's change events are published by its first run, with no mode
   });
   try {
     service.submit(t.purl);
-    await vi.waitFor(() => expect(synth).toHaveBeenCalled(), { timeout: 3000 });
-    expect(atFirstExtraction!.index, "published before extraction").toBeDefined();
-    const index = TechIndex.parse(JSON.parse(atFirstExtraction!.index!));
+    await vi.waitFor(() => expect(service.status(t.purl)?.state).toBe("monitoring"), { timeout: 3000 });
+    const index = TechIndex.parse(JSON.parse(readFileSync(join(catalogDir(), "v1", "tech", "example.json"), "utf8")));
     expect(index.shards).toEqual([]);
     expect(index.events?.map((e) => [e.line, e.records])).toEqual([["1", 2]]);
     const events = gunzipSync(readFileSync(join(catalogDir(), index.events![0]!.path))).toString().trim().split("\n").map((l) => EventLine.parse(JSON.parse(l)));
@@ -90,10 +78,8 @@ test("a new package's change events are published by its first run, with no mode
     ]);
     expect(events[1]!.chunks[0]!.text).toBe(body("1.2.0"));
     expect(events.every((e) => e.freshness.first_seen && e.freshness.first_published && e.freshness.backfilled)).toBe(true);
-    expect(atFirstExtraction!.modelCalls).toBe(0);
-    expect(atFirstExtraction!.asked.filter((u) => /typesafe|openai|vercel\.sh|anthropic|cloudflare|completions/i.test(u))).toEqual([]);
-    await vi.waitFor(() => expect(service.status(t.purl)?.state).toBe("monitoring"), { timeout: 3000 });
-    expect(model).not.toHaveBeenCalled();
+    // Not one request to a model provider over the whole run.
+    expect(asked.filter((u) => /typesafe|openai|vercel\.sh|anthropic|completions/i.test(u))).toEqual([]);
   } finally {
     service.stop();
   }

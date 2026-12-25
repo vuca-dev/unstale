@@ -18,8 +18,8 @@
 # work (the model): read-only token, no write credential, no Cloudflare or signing secrets, and a tool allowlist
 # (ALLOWED_TOOLS: files, builds, tests, git without push, read-only gh; no web fetch, no curl), with the OAuth token
 # scrubbed from the commands it runs and no project settings or hooks loaded; commits locally and
-# leaves patches, PR text, replies and its log as an artifact. Evals may call models through AGENT_AI_GATEWAY_API_KEY
-# (a separate key, revocable on its own) within AGENT_EVAL_BUDGET_USD a run.
+# leaves patches, PR text, replies and its log as an artifact. It holds no model provider key: an eval that
+# needs model calls is left for a local run.
 # publish (no model, no code from the agent's branch): the only job with AGENT_GH_TOKEN; refuses changes to .github/
 # and outputs that contain a secret, then pushes, opens the PR or posts the replies, and saves the log to the
 # agent-memory branch (publish.sh). The agent never holds a token that could push to main or create a release tag.
@@ -31,8 +31,7 @@
 # reviews or comments never start a job or reach the agent. Rounds stop after ROUND_MAX pushes. Nothing is merged.
 #
 # Secrets: CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`), AGENT_GH_TOKEN (fine-grained, this repository only:
-# contents and pull requests read/write), AGENT_AI_GATEWAY_API_KEY (optional), CLOUDFLARE_API_TOKEN and
-# CLOUDFLARE_ACCOUNT_ID (read for analytics). Variable: AGENT_EVAL_BUDGET_USD (default 5).
+# contents and pull requests read/write), CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (read for analytics).
 # Branches agent-memory and agent/** are limited to admins by repository rulesets.
 name: agents
 
@@ -286,8 +285,6 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          AI_GATEWAY_API_KEY: ${{ secrets.AGENT_AI_GATEWAY_API_KEY }}
-          EVAL_BUDGET_USD: ${{ vars.AGENT_EVAL_BUDGET_USD || '5' }}
           BASE_SHA: ${{ needs.gate.outputs.base }}
           ROUND: ${{ needs.gate.outputs.round }}
           PR: ${{ needs.gate.outputs.pr }}
@@ -301,7 +298,6 @@ jobs:
             echo "- LANE=$LANE MODE=$MODE today=$(date -u +%Y-%m-%d)"
             echo "- Repository checkout: $PWD (HEAD $START). BASE_SHA (last run reviewed): ${BASE_SHA:-none}"
             echo "- OUT=$OUT MEMORY_DIR=$MEMORY_DIR OBS_DIR=$OBS_DIR"
-            echo "- Eval model budget: \$${EVAL_BUDGET_USD} this run; AI_GATEWAY_API_KEY is $([ -n "$AI_GATEWAY_API_KEY" ] && echo set || echo 'not set: no model calls for evals')."
             echo "- Tools outside the allowlist are denied; work within it rather than retrying."
             if [ "$MODE" = round ]; then
               echo "- Review round $ROUND of at most $ROUND_MAX on PR #$PR. Findings to answer: REVIEW_FILE=$REVIEW_FILE"
@@ -370,7 +366,6 @@ jobs:
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_REF: ${{ needs.gate.outputs.head_ref }}
           SCAN_CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          SCAN_AGENT_AI_GATEWAY_API_KEY: ${{ secrets.AGENT_AI_GATEWAY_API_KEY }}
         run: |
           OUT="$RUNNER_TEMP/out" WORK="$GITHUB_WORKSPACE/work" TRUSTED="$GITHUB_WORKSPACE/trusted/.github/scripts/agents" \
             REVIEW_FILE="$RUNNER_TEMP/in/review.json" bash "$GITHUB_WORKSPACE/trusted/.github/scripts/agents/publish.sh"
