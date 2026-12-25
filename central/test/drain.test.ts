@@ -678,6 +678,17 @@ test("token-free first pass: a waiting new technology's advisories are published
   expect(service.jobs.get("pkg:npm/gamma")!.stage).toMatch(/^Admitted for coverage \(test\); 1 security advisory record published/);
 });
 
+test("a requested package's failed first pass logs its hash and the error's class, never a message that names it", async () => {
+  vi.spyOn(discovery, "discoverTechnology").mockRejectedValue(new FetchFailure("http_status", "https://registry.npmjs.org/corp-secret-sdk: HTTP 503", 503));
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const service = new CoverageService(1, { limits: limits({ tokensPerPeriod: 0 }), advisoriesFirst: 1 }).hold();
+  service.enqueue([{ purl: "pkg:npm/corp-secret-sdk", demand: 1 }]);
+  await service.drain(Date.now() + 2_000, 500, 10);
+  const lines = log.mock.calls.map((c) => c.map(String).join(" "));
+  expect(lines).toContain(`advisories first: requested package ${sha256("pkg:npm/corp-secret-sdk").slice(0, 12)}: HTTP 503`);
+  expect(lines.filter((l) => l.includes("corp-secret-sdk"))).toEqual([]);
+});
+
 test("each pause of every start logs its host, status, the Retry-After applied and how long it held, once it ends", async () => {
   vi.useFakeTimers();
   const answer = noSources().getMockImplementation()!;
