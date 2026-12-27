@@ -91,7 +91,8 @@ about changes it would not know to ask about.
 
 - **Agents:** Claude Code, Codex, Cursor, opencode
 - **Ecosystems:** npm (TypeScript, JavaScript), PyPI (Python) and crates.io (Rust). Versions come from your
-lockfile: npm, pnpm, Yarn, uv, Poetry, PDM, Pipenv and Cargo. Any package in a supported ecosystem works with no
+lockfile: npm, pnpm, Yarn, uv, Poetry, PDM, Pipenv and Cargo. Tools that only a CI workflow or Dockerfile installs count
+too, when it pins one exact version and the catalog covers them. Any package in a supported ecosystem works with no
 per-package setup. If the catalog does not cover a package yet, unstale queues it for coverage. `unstale status` shows
 its progress.
 

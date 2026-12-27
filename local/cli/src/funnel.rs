@@ -157,6 +157,8 @@ pub struct Outcome<'a> {
     /// Package URLs whose headline reading keeps a declared range (an unlocked or fresh-install reading, a library's
     /// range): a target it does not admit needs the range changed, not just an install.
     pub ranges: BTreeMap<String, crate::stack::Range>,
+    /// Technologies whose every package here (type stubs aside) is one only a workflow or Dockerfile pins (`Dep::pinned`).
+    pub pinned_only: BTreeSet<String>,
     /// Why no technology is covered yet, when the client knows (a deferred registration); set by the caller.
     pub uncovered: Option<String>,
     /// Why nothing was checked, when no dependency was read at all (`stack::unread_note`); set by the caller.
@@ -1264,14 +1266,30 @@ fn beyond_index(v: &Version, index: &[IndexRelease]) -> bool {
     v.pre.is_empty() && index.iter().filter_map(|x| parse_version(&x.version)).max().is_some_and(|top| *v > top)
 }
 
-fn tech_lits(tech: &str, td: &TechData) -> TechLits {
-    // The technology's own packages: the index's, else every package its records name (older catalogs). A technology
-    // with no records is not in the stack either way.
-    let comps: BTreeSet<String> = if td.index.components.is_empty() || td.records.is_empty() {
+/// The technology's own packages: the index's, else every package its records name (older catalogs). A technology
+/// with no records is not in the stack either way.
+fn components(td: &TechData) -> BTreeSet<String> {
+    if td.index.components.is_empty() || td.records.is_empty() {
         td.records.iter().flat_map(|r| r.r.releases.iter().map(|x| normalize_purl(&x.component))).collect()
     } else {
         td.index.components.iter().map(|c| normalize_purl(c)).collect()
-    };
+    }
+}
+
+/// Leaves out the packages only a workflow or Dockerfile pins (`Dep::pinned`) of a technology one of whose packages a
+/// manifest declares: a one-off install in CI never sets the version the reviews read (NousResearch/hermes-agent:
+/// `playwright-core` 1.65.0 declared, `playwright@1.62.1` installed by one workflow).
+pub fn declared_over_pinned(stack: &mut Stack, catalog: &Catalog) {
+    for td in catalog.techs.values() {
+        let comps = components(td);
+        if comps.iter().any(|c| !crate::util::stub_package(c) && stack.deps.get(c).is_some_and(|d| !d.pinned)) {
+            stack.deps.retain(|c, d| !d.pinned || !comps.contains(c));
+        }
+    }
+}
+
+fn tech_lits(tech: &str, td: &TechData) -> TechLits {
+    let comps = components(td);
     let mut exclude: BTreeSet<String> = comps.iter().filter_map(|c| purl_name(c)).collect();
     exclude.insert(tech.to_string());
     let per_record: Vec<Vec<String>> = td.records.iter().map(|r| record_lits(r, &exclude)).collect();
@@ -1712,6 +1730,11 @@ pub fn run<'a>(inp: &Input<'a>) -> Outcome<'a> {
             a
         };
         out.technologies.push(tech.clone());
+        // One pin is enough: beside a declared package it was left out already (`declared_over_pinned`).
+        let pinned_only = present.iter().any(|c| inp.stack.deps.get(*c).is_some_and(|d| d.pinned));
+        if pinned_only {
+            out.pinned_only.insert(tech.clone());
+        }
         out.packages.insert(tech.clone(), present.iter().filter_map(|c| purl_name(c)).collect());
         // The lockfile each package's headline version is read from: a prerequisite is checked against its root.
         let head_lock = |c: &str| choices.get(&c.to_string()).and_then(|ch| ch.head.lock.clone());
@@ -1729,8 +1752,15 @@ pub fn run<'a>(inp: &Input<'a>) -> Outcome<'a> {
                 out.ranges.insert(normalize_purl(c), r.clone());
             }
             let others = d.others_than(h);
-            if !others.is_empty() {
+            // A tool no manifest declares is named with the file that pins it: that file is what a bump edits.
+            if !others.is_empty() || d.pinned {
                 out.headline.insert((*c).clone(), (h.dir.clone(), h.source.clone()));
+            }
+            if d.pinned {
+                // Also where the records name a sibling (`playwright` for a pinned `playwright-core`).
+                for s in comps.iter().filter(|s| !present.contains(s)) {
+                    out.headline.entry(s.clone()).or_insert_with(|| (h.dir.clone(), h.source.clone()));
+                }
             }
             if let (Some(m), Some((n, k))) = (ch.moved, ch.used_most) {
                 out.versions.insert(normalize_purl(c), h.version.clone());
@@ -2349,7 +2379,8 @@ pub fn run<'a>(inp: &Input<'a>) -> Outcome<'a> {
                         opp.route = Route::Baseline;
                     } else if requires_miss {
                         opp.route = Route::RequiresAbsent;
-                    } else if settled(release, &installed, &td.index.releases, site) {
+                    } else if settled(release, &installed, &td.index.releases, site) || (!site && pinned_only) {
+                        // Nor a feature of a tool only a workflow or Dockerfile installs, when nothing here names it.
                         opp.route = Route::NoSite;
                     }
                 }
@@ -2895,7 +2926,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn stack(deps: &[(&str, &str)], node: Option<&str>) -> Stack {
-        Stack {
+        Stack { pin_files: vec![],
             packages: vec![],
             deps: deps
                 .iter()
@@ -4882,6 +4913,55 @@ mod tests {
         assert_eq!(route_of(&out, "jsdom:fragment"), &Route::NoSite, "a file that does not use jsdom is no site");
         assert_eq!(ids(&out, &out.improvements), vec!["jsdom:sited", "jsdom:recent"]);
         assert!(why(&out, &[]).contains("2 opt-in on the installed line for a year or more with no site"), "{}", why(&out, &[]));
+    }
+
+    #[test]
+    fn a_tool_only_a_workflow_installs_is_offered_a_feature_only_where_the_code_names_it() {
+        let mut c = catalog(
+            "yaml",
+            0,
+            vec![
+                with(rec("yaml:alias", "pkg:npm/yaml", "2.6.0"), json!({"benefit":["correctness"],"terms":[["Node", 0]]})),
+                with(rec("yaml:sited", "pkg:npm/yaml", "2.6.0"), json!({"benefit":["correctness"],"terms":[["parseDocument", 0]]})),
+            ],
+        );
+        c.techs.get_mut("yaml").unwrap().index.releases = vec![unstale_schema::catalog::IndexRelease { version: "2.6.0".into(), date: "2026-08-01".into(), line: "2".into(), line_start: false }];
+        let r = repo(&[("a.js", "import { parseDocument } from 'yaml';\nparseDocument(x);\n"), ("b.js", "const n = new Node();\n")]);
+        let l = Ledger::default();
+        let mut s = stack(&[("yaml", "2.6.1")], None);
+        assert_eq!(route_of(&run_with(&c, &s, &r, &l), "yaml:alias"), &Route::ImprovementsPass, "a declared package");
+        s.deps.get_mut("pkg:npm/yaml").unwrap().pinned = true;
+        let out = run_with(&c, &s, &r, &l);
+        assert_eq!(route_of(&out, "yaml:alias"), &Route::NoSite);
+        assert_eq!(route_of(&out, "yaml:sited"), &Route::ImprovementsPass);
+    }
+
+    #[test]
+    fn a_declared_type_stub_alone_is_no_pinned_tool() {
+        let c = catalog("node-types", 0, vec![with(rec("node:a", "pkg:npm/%40types/node", "2.6.0"), json!({"benefit":["correctness"],"terms":[["Node", 0]]}))]);
+        let s = stack(&[("@types/node", "2.6.1")], None);
+        let (r, l) = (repo(&[("a.js", "const n = new Node();\n")]), Ledger::default());
+        assert!(run_with(&c, &s, &r, &l).pinned_only.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_tool_is_named_with_its_file_whichever_package_the_record_is_of() {
+        let c = catalog("ui", 0, vec![rec("ui:a", "pkg:npm/ui", "1.3.0"), rec("ui:b", "pkg:npm/ui-core", "1.3.0")]);
+        let (r, l) = (repo(&[]), Ledger::default());
+        let mut s = stack(&[], None);
+        let mut core = crate::stack::Dep::new("ui-core", true);
+        core.read_under(".github/workflows", parse_version("1.2.0"), "pinned in .github/workflows/ci.yml".into(), true, None, None);
+        core.pinned = true;
+        s.deps.insert(crate::util::npm_purl("ui-core"), core);
+        s.settle();
+        let out = run_with(&c, &s, &r, &l);
+        assert_eq!(out.headline["pkg:npm/ui"], out.headline["pkg:npm/ui-core"]);
+        // Beside a declared package of the technology, the pin is left out (`declared_over_pinned`).
+        let mut dom = crate::stack::Dep::new("ui", true);
+        dom.read(".", parse_version("1.2.5"), "package-lock.json".into());
+        s.deps.insert(crate::util::npm_purl("ui"), dom);
+        declared_over_pinned(&mut s, &c);
+        assert_eq!(s.deps.keys().collect::<Vec<_>>(), ["pkg:npm/ui"]);
     }
 
     #[test]

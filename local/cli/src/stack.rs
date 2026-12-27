@@ -100,6 +100,9 @@ pub struct Dep {
     /// PyPI: the directories where only an optional extra declares it (`pip install pkg[docs]`): what it requires
     /// does not bound the default install's versions there (`pypi::assume_newest_in`).
     pub optional_dirs: BTreeSet<String>,
+    /// No manifest declares it: a CI workflow or Dockerfile installs it at an exact version (`pinned`). A tool the
+    /// repository runs, not a library its code is written against.
+    pub pinned: bool,
 }
 
 /// One manifest's version of a dependency.
@@ -148,7 +151,7 @@ impl Dep {
     }
 
     pub fn new(name: &str, public_candidate: bool) -> Dep {
-        Dep { name: name.to_string(), public_candidate, version: None, source: String::new(), readings: vec![], pins: vec![], seen: Seen::Unknown, aliases: BTreeSet::new(), unaliased: false, alias_dirs: BTreeSet::new(), own_dirs: BTreeSet::new(), unpinned: vec![], optional_dirs: BTreeSet::new() }
+        Dep { name: name.to_string(), public_candidate, version: None, source: String::new(), readings: vec![], pins: vec![], seen: Seen::Unknown, aliases: BTreeSet::new(), unaliased: false, alias_dirs: BTreeSet::new(), own_dirs: BTreeSet::new(), unpinned: vec![], optional_dirs: BTreeSet::new(), pinned: false }
     }
 
     /// One manifest's version (`None` when it cannot be read: a tag, a workspace link). The headline is set by
@@ -289,6 +292,8 @@ pub struct Pin {
 pub struct Stack {
     pub packages: Vec<Package>,
     pub deps: BTreeMap<String, Dep>,
+    /// The CI and Docker files read for tool pins (`pinned`), whether they pin any or not.
+    pub pin_files: Vec<String>,
     /// Source-aware Cargo workspace, declaration, and lockfile inventory.
     pub cargo: crate::cargo::CargoInventory,
     /// The lowest Node version the project supports, and where that came from: the lowest `engines.node` floor of
@@ -361,7 +366,7 @@ impl Stack {
     /// Technology ids worth asking the catalog for: each package name, and a scope's name. Only a candidate;
     /// a technology is in the stack when its records name one of these package URLs.
     pub fn candidates(&self) -> BTreeSet<String> {
-        self.deps.values().flat_map(dep_candidates).collect()
+        self.deps.iter().flat_map(|(p, d)| dep_candidates(p, d)).collect()
     }
 
     /// Candidates that only private dependencies give (`Dep::public_candidate`, and a scoped npm package the public
@@ -370,8 +375,8 @@ impl Stack {
     pub fn withheld(&self, cache: &Path) -> BTreeSet<String> {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let named = |(p, d): &(&String, &Dep)| d.public_candidate && (!self.registries.needs_identity(p) || crate::privacy::known_public(cache, p, at));
-        let public: BTreeSet<String> = self.deps.iter().filter(named).flat_map(|(_, d)| dep_candidates(d)).collect();
-        self.deps.iter().filter(|e| !named(e)).flat_map(|(_, d)| dep_candidates(d)).filter(|c| !public.contains(c)).collect()
+        let public: BTreeSet<String> = self.deps.iter().filter(named).flat_map(|(p, d)| dep_candidates(p, d)).collect();
+        self.deps.iter().filter(|e| !named(e)).flat_map(|(p, d)| dep_candidates(p, d)).filter(|c| !public.contains(c)).collect()
     }
 
     /// The lowest version of a language runtime the project declares it supports, and where that came from: Node
@@ -439,7 +444,11 @@ pub fn runtime_name(name: &str) -> Option<&'static str> {
 }
 
 /// The catalog technologies a dependency's name may be: the name, or a scoped name's scope and name.
-pub fn dep_candidates(d: &Dep) -> Vec<String> {
+pub fn dep_candidates(purl: &str, d: &Dep) -> Vec<String> {
+    // Never registered for coverage, so no answer gives its technology: its id is worked out here (`pinned`).
+    if d.pinned {
+        return vec![crate::pinned::technology(&d.name, purl)];
+    }
     match d.name.strip_prefix('@').and_then(|s| s.split_once('/')) {
         Some((scope, name)) => vec![scope.to_lowercase(), name.to_lowercase()],
         None => vec![d.name.to_lowercase()],
@@ -456,7 +465,9 @@ pub fn settle(deps: &mut BTreeMap<String, Dep>) -> Option<(usize, String)> {
         d.source = if d.readings.len() > 1 { format!("{} in {}", h.source, place(&h.dir)) } else { h.source.clone() };
         let others = d.others();
         // A workspace package's headline is Yarn's `0.0.0-use.local` placeholder, not a version a fixture's copy differs from.
-        if (h.version.major, h.version.minor, h.version.patch) != (0, 0, 0)
+        // No manifest declares a pinned tool, and one a declared package outranks is left out later (`declared_over_pinned`).
+        if !d.pinned
+            && (h.version.major, h.version.minor, h.version.patch) != (0, 0, 0)
             && let Some((v, rs)) = others.first()
         {
             let more = others.iter().map(|(_, rs)| rs.len()).sum::<usize>() - 1;
@@ -580,8 +591,23 @@ pub fn detect_in(root: &Path, env: &crate::privacy::Env) -> Result<Stack> {
     let mut local_names: BTreeSet<String> = BTreeSet::new();
     // Registry and index configuration files, and the directories of manifests (whose own `.npmrc` may be gitignored).
     let (mut configs, mut manifest_dirs) = (vec![], BTreeSet::new());
+    // CI workflows and Dockerfiles, whose commands install tools no manifest declares (`pinned`).
+    let mut pin_files: Vec<String> = vec![];
+    // The repository's own packages, never its dependencies there.
+    let mut own: BTreeSet<String> = BTreeSet::new();
+    // Not an example's or a fixture's: its name says nothing of what CI installs.
+    let project = |path: &str| matches!(crate::usage::path_role(path), crate::usage::Role::App | crate::usage::Role::Tooling);
     for e in walker(root).flatten() {
         let name = e.file_name().to_string_lossy();
+        if e.file_type().is_some_and(|t| t.is_file()) {
+            let rel = rel_dir(root, e.path());
+            if matches!(&*name, "pyproject.toml" | "setup.cfg" | "setup.py") && project(&rel) {
+                own.extend(std::fs::read_to_string(e.path()).ok().and_then(|t| crate::pypi::project_name(&name, &t)).map(|n| crate::pypi::purl(&n)));
+            }
+            if crate::pinned::reads(&rel) {
+                pin_files.push(rel);
+            }
+        }
         if crate::privacy::is_config(&name) || name == "Cargo.toml" || crate::pypi::requirements_project(e.path()).is_some() {
             configs.push(e.path().to_path_buf());
         }
@@ -996,6 +1022,8 @@ pub fn detect_in(root: &Path, env: &crate::privacy::Env) -> Result<Stack> {
             }
         }
     }
+    own.extend(packages.iter().filter(|p| project(&format!("{}/package.json", p.dir))).filter_map(|p| p.own.clone()));
+    crate::pinned::detect(root, &pin_files, &own, &mut deps);
     // No name a private registry serves is ever named to a third party (`privacy`).
     // A test, example or fixture directory's configuration is its own (a local Verdaccio a test publishes to): it keeps
     // private the packages only such directories declare, and, for the rest, only the scopes and names it lists.
@@ -1044,7 +1072,7 @@ pub fn detect_in(root: &Path, env: &crate::privacy::Env) -> Result<Stack> {
         ));
     }
     let unlocked = unlocked_used.into_iter().collect();
-    let mut st = Stack { packages, deps, cargo, node, node_by_lock, python, notes, unreadable, stub_runtimes, spread: 0, standalone, registries, fixture_registries, peers, unlocked };
+    let mut st = Stack { packages, deps, pin_files, cargo, node, node_by_lock, python, notes, unreadable, stub_runtimes, spread: 0, standalone, registries, fixture_registries, peers, unlocked };
     st.settle();
     Ok(st)
 }

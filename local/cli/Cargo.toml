@@ -29,6 +29,8 @@ ring = "0.17"
 regex = "1"
 # Blocking HTTP for http(s) catalogs; rustls (ring) with webpki roots, no gzip so shard bytes stay as published.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# CI workflows (`pinned`): anchors, block scalars and flow style as the CI reads them.
+yaml-rust2 = { version = "0.13", default-features = false }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]

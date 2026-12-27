@@ -536,7 +536,7 @@ impl PackageProgress {
             .deps
             .iter()
             .map(|(purl, d)| {
-                let mut names: BTreeSet<String> = stack::dep_candidates(d).into_iter().collect();
+                let mut names: BTreeSet<String> = stack::dep_candidates(purl, d).into_iter().collect();
                 names.extend(pending.jobs.get(purl).map(|j| j.technology.clone()));
                 names
             })
@@ -1693,6 +1693,10 @@ fn highlight_indices(out: &Outcome, w: &World) -> Vec<usize> {
                 .iter()
                 .filter(|(term, _)| specific_reference(term, &w.stack))
                 .count();
+            // A tool only a workflow or Dockerfile installs is offered a feature only where something names it.
+            if specific == 0 && out.pinned_only.contains(&o.rec.r.technology) {
+                return None;
+            }
             // A broad security benefit or config-file hit is not proof this repo uses a feature.
             let impact = match r.change_type {
                 ChangeType::NewApi => 700,
@@ -5048,7 +5052,7 @@ mod tests {
             declared: declared.iter().map(|s| s.to_string()).collect(),
             own: None,
         };
-        let st = crate::stack::Stack {
+        let st = crate::stack::Stack { pin_files: vec![],
             packages: vec![manifest(&["pkg:pypi/django", "pkg:pypi/aiohttp"]), manifest(&["pkg:pypi/django"])],
             deps: Default::default(), cargo: Default::default(),
             node: None, node_by_lock: Default::default(), python: None,
@@ -5159,7 +5163,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"data":{"last_day":1,"last_month":40,"last_week":12},"package":"django","type":"recent_downloads"}"#).unwrap();
         assert_eq!(pypistats_last_week(&v), Some(12));
         assert_eq!(pypistats_last_week(&serde_json::json!({"data": {}})), None);
-        let st = stack::Stack { packages: vec![], deps: Default::default(), cargo: Default::default(), node: None, node_by_lock: Default::default(), python: None, notes: vec![], unreadable: 0, stub_runtimes: Default::default(), spread: 0, standalone: vec![], registries: Default::default(), fixture_registries: Default::default(), peers: vec![], unlocked: vec![] };
+        let st = stack::Stack { packages: vec![], deps: Default::default(), pin_files: vec![], cargo: Default::default(), node: None, node_by_lock: Default::default(), python: None, notes: vec![], unreadable: 0, stub_runtimes: Default::default(), spread: 0, standalone: vec![], registries: Default::default(), fixture_registries: Default::default(), peers: vec![], unlocked: vec![] };
         let purls: BTreeSet<String> = ["pkg:pypi/aiohttp", "pkg:pypi/django", "pkg:pypi/zstandard"].map(String::from).into();
         let downloads: BTreeMap<String, u64> = [("pkg:pypi/zstandard", 9_000_000), ("pkg:pypi/django", 3_000_000)].map(|(p, d)| (p.to_string(), d)).into();
         assert_eq!(registration_order(&purls, &st, &downloads, &BTreeMap::new()), ["pkg:pypi/zstandard", "pkg:pypi/django", "pkg:pypi/aiohttp"]);
@@ -5280,7 +5284,7 @@ mod tests {
     #[test]
     fn catalog_progress_counts_each_direct_package_once_whatever_names_it_is_looked_up_under() {
         let dep = |name: &str| crate::stack::Dep::new(name, true);
-        let st = crate::stack::Stack {
+        let st = crate::stack::Stack { pin_files: vec![],
             packages: vec![],
             deps: [("pkg:pypi/flask", dep("flask")), ("pkg:npm/%40babel/core", dep("@babel/core"))].map(|(p, d)| (p.to_string(), d)).into(),
             cargo: Default::default(),
@@ -6205,7 +6209,7 @@ mod tests {
         assert!(major_step(&v("0.27.10"), &v("0.28.0")), "a minor step on 0.x is a major one");
         assert!(!major_step(&v("0.27.1"), &v("0.27.10")));
         assert!(major_step(&v("0.2.1"), &v("20.0.1")), "read the other way: a 0.2.1 capability predates a project on 20");
-        let st = crate::stack::Stack { packages: vec![], deps: Default::default(), cargo: Default::default(), node: None, node_by_lock: Default::default(), python: None, notes: vec![], unreadable: 0, stub_runtimes: Default::default(), spread: 0, standalone: vec![], registries: Default::default(), fixture_registries: Default::default(), peers: vec![], unlocked: vec![] };
+        let st = crate::stack::Stack { packages: vec![], deps: Default::default(), pin_files: vec![], cargo: Default::default(), node: None, node_by_lock: Default::default(), python: None, notes: vec![], unreadable: 0, stub_runtimes: Default::default(), spread: 0, standalone: vec![], registries: Default::default(), fixture_registries: Default::default(), peers: vec![], unlocked: vec![] };
         assert!(!specific_reference("connection", &st));
         assert!(specific_reference("cacheLife", &st));
         assert!(specific_reference("client.beta.agents.environments", &st));

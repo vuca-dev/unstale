@@ -8,6 +8,7 @@ mod cargo;
 mod deprecations;
 mod onboarding;
 mod onboarding_ui;
+mod pinned;
 mod pipeline;
 mod privacy;
 mod prompts;
@@ -843,11 +844,14 @@ fn world(ctx: &Ctx) -> Result<World> {
 /// ledger again: on a large repository reading the code is most of the time, and a process that reports more than
 /// once (init following coverage) needs it once.
 fn world_reusing(ctx: &Ctx, prev: Option<&World>) -> Result<World> {
-    let st = match prev {
+    let mut st = match prev {
         Some(w) => w.stack.clone(),
         None => Rc::new(stack::detect(&ctx.root)?),
     };
     let catalog = load_catalog(ctx, &st);
+    if st.deps.values().any(|d| d.pinned) {
+        funnel::declared_over_pinned(Rc::make_mut(&mut st), &catalog);
+    }
     let lp = ctx.tool.join(LEDGER_FILE);
     let lf = LedgerFile::load(&lp);
     for w in lf.warnings(&lp) {

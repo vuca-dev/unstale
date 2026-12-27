@@ -2404,6 +2404,12 @@ fn read_attrs(root: &Path) -> Vec<(Gitignore, Role)> {
     out
 }
 
+/// The role a `.gitattributes` linguist line gives a path (the last match wins), for a reader without a `Repo`.
+pub fn attr_roles(root: &Path) -> impl Fn(&str) -> Option<Role> {
+    let attrs = read_attrs(root);
+    move |path| attrs.iter().rev().find(|(g, _)| g.matched_path_or_any_parents(path, false).is_ignore()).map(|(_, r)| *r)
+}
+
 impl Repo {
     /// A read file's text (`files` is sorted by path).
     pub fn text(&self, path: &str) -> Option<&str> {

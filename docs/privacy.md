@@ -19,8 +19,8 @@ commands refresh the ones unstale already wrote and add none. When an upgrade br
 
 ## Session start
 
-Each session start makes one conditional request: the catalog's list of packages, sent back only if it changed. If the list changed, or your manifest or lockfile
-changed, it starts a background sync. That sync contacts what `unstale status` contacts: the catalog and the public
+Each session start makes one conditional request: the catalog's list of packages, sent back only if it changed. If the list changed, or your manifest, lockfile
+or a pinned tool's file changed, it starts a background sync. That sync contacts what `unstale status` contacts: the catalog and the public
 registries. Then, if you chose a provider, the new release notes are sent to it and to no one else. The hook gives up
 after 1.2 seconds, so it never holds up a session, always exits 0 and prints at most one line.
 `"session_sync": false` in `.unstale/config.json` turns the sync off. It keeps its state in
@@ -47,6 +47,12 @@ For advisories, the client sends the package names and versions that its lockfil
 unstale never names a private package to npm, PyPI, crates.io, OSV or the coverage
 service. A package is private if your lockfile installed it from anywhere but the public registry, or if your registry
 configuration points elsewhere. `UNSTALE_NO_REGISTRY=1` turns off every third-party lookup.
+
+The client also reads GitHub and GitLab workflows and Dockerfiles, for tools they install at one exact version (`npm install -g
+prettier@3.8.1`). Nothing there proves where such a tool comes from, so one found only there is never looked up or registered by name.
+It is matched on your machine against the catalog's published list. If the list has that name, the client fetches its catalog files
+as for any other technology.
+
 ### Which configuration it reads, and edge cases
 
 The client reads `.npmrc` (the repository's, nested ones and `~/.npmrc`), `NPM_CONFIG_*` variables, `.yarnrc.yml`
