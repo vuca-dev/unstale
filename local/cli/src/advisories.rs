@@ -935,7 +935,8 @@ pub fn graphs(root: &Path, st: &Stack) -> Vec<Graph> {
             // A dependency the stack read as public (a lockfile fetched it from a registry) is no package of this
             // repository's own, even when a manifest here shares its name.
             if (own.contains(&n.name) && !st.deps.get(&purl).is_some_and(|d| d.public_candidate))
-                || st.deps.get(&purl).is_some_and(|d| !d.public_candidate)
+                // A CI pin (`pinned`) says nothing of a package the lockfile holds too: the lockfile says where it is from.
+                || st.deps.get(&purl).is_some_and(|d| !d.public_candidate && !d.pinned)
                 || !st.registries.may_name(&purl, n.seen)
                 || (fixture && !st.fixture_registries.may_name(&purl, n.seen))
             {

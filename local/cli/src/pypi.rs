@@ -356,6 +356,25 @@ fn pyproject(text: &str) -> Option<(Vec<Req>, Option<String>, Vec<Req>)> {
     Some((out, name, extras))
 }
 
+/// The distribution a `pyproject.toml`, `setup.cfg` or `setup.py` builds: the repository's own.
+pub fn project_name(file: &str, text: &str) -> Option<String> {
+    if file == "pyproject.toml" {
+        return pyproject(text)?.1;
+    }
+    if file == "setup.cfg" {
+        let metadata = text.lines().map(str::trim).skip_while(|l| *l != "[metadata]").skip(1).take_while(|l| !l.starts_with('['));
+        return metadata.filter_map(|l| l.strip_prefix("name")?.trim_start().strip_prefix(['=', ':'])).map(|v| normalize(v.trim())).next();
+    }
+    // `setup(name="x", …)`, or `name=NAME` with `NAME = "x"` in the same file. An extension or an argument built before
+    // the call has a `name` of its own.
+    let text = &text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+    let text = text.as_str();
+    let call = regex::Regex::new(r"\bsetup\s*\(").ok()?.find_iter(text).last()?.end();
+    let given = |key: &str| regex::Regex::new(&format!(r#"\b{key}\s*=\s*(?:["']([^"']+)["']|([A-Za-z_]\w*))"#)).ok()?.captures(if key == "name" { &text[call..] } else { text }).map(|c| (c.get(1).map(|m| m.as_str().to_string()), c.get(2).map(|m| m.as_str().to_string())));
+    let (literal, variable) = given("name")?;
+    literal.or_else(|| given(&variable?)?.0).map(|n| normalize(&n))
+}
+
 /// A lockfile's pinned versions by normalised name.
 #[derive(Debug, Clone)]
 struct Lock {

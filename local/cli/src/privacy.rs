@@ -1957,4 +1957,25 @@ mod tests {
         let st = crate::stack::detect_in(repo.path(), &env(None, &[])).unwrap();
         assert!(st.deps["pkg:pypi/requests"].public_candidate && st.deps["pkg:npm/react"].public_candidate);
     }
+
+
+    #[test]
+    fn a_ci_pin_keeps_the_advisories_of_a_package_a_lockfile_holds() {
+        let mut asked = vec![];
+        for run in ["true", "npm i -g tar@7.0.0", "pip install urllib3==2.0.0"] {
+            let (home, repo, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            write(repo.path(), "package.json", r#"{"name":"app","dependencies":{"react":"18.2.0"}}"#);
+            write(repo.path(), "package-lock.json", r#"{"lockfileVersion": 3, "packages": {
+                "": {"name": "app", "dependencies": {"react": "18.2.0"}},
+                "node_modules/react": {"version": "18.2.0", "resolved": "https://registry.npmjs.org/react/-/react-18.2.0.tgz", "integrity": "sha512-aa", "dependencies": {"tar": "^6"}},
+                "node_modules/tar": {"version": "6.1.0", "resolved": "https://registry.npmjs.org/tar/-/tar-6.1.0.tgz", "integrity": "sha512-bb"}}}"#);
+            write(repo.path(), "py/pyproject.toml", "[project]\nname = \"p\"\nversion = \"1\"\ndependencies = [\"requests\"]\n");
+            write(repo.path(), "py/uv.lock", "version = 1\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = { virtual = \".\" }\ndependencies = [{ name = \"requests\" }]\n\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsource = { registry = \"https://pypi.org/simple\" }\ndependencies = [{ name = \"urllib3\" }]\n\n[[package]]\nname = \"urllib3\"\nversion = \"1.26.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n");
+            write(repo.path(), ".github/workflows/ci.yml", &format!("on: push\njobs:\n  a:\n    steps:\n      - run: {run}\n"));
+            let (_, _, osv, _) = requests_with(repo.path(), &env(Some(home.path()), &[]), cache.path(), |_| Some(true));
+            asked.push(osv);
+        }
+        assert!(asked[0].iter().any(|p| format!("{p:?}").contains("tar")), "{asked:?}");
+        assert!(asked.iter().all(|a| *a == asked[0]), "{asked:?}");
+    }
 }

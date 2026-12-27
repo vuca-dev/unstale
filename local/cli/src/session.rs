@@ -9,7 +9,7 @@
 //!
 //! With the switch on, its only catalog request is the conditional request for the catalog's list of technologies
 //! ([`sync::quick_check`], [`CATALOG_TIMEOUT`]): when the list and this repository's cached indexes agree, nothing else
-//! is asked for. A changed list, or a changed manifest or lockfile ([`stack_print`]), starts the background stage
+//! is asked for. A changed list, or a changed manifest, lockfile or pin file ([`stack_print`]), starts the background stage
 //! ([`background`], `unstale session-sync`) as a detached process with no inherited stdin, stdout or stderr; the hook
 //! waits (within its deadline) only until that process holds the repository's lock, so one is never started twice.
 //!
@@ -108,18 +108,32 @@ fn stack_file(name: &str) -> bool {
         || (name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in")))
 }
 
+/// Watched before it exists: the first workflow of a repository may pin a tool.
+const WORKFLOWS: &str = ".github/workflows";
+
 /// A fingerprint of the stack files directly in each manifest directory (name, size, modification time): cheap
 /// enough for session start, and unchanged by any other file. A new project directory elsewhere is seen at the next
 /// catalog change.
 fn stack_print(root: &Path, dirs: &[String]) -> String {
     let mut lines = vec![];
+    // What a print covers: one taken before pins counted is out of date.
+    lines.push("pins".to_string());
     for d in dirs {
         let Ok(rd) = std::fs::read_dir(root.join(d)) else {
+            if d == WORKFLOWS {
+                continue;
+            }
             lines.push(format!("{d} -"));
             continue;
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
+            // A pin file counts by what it pins: most edits to a workflow change no version.
+            let path = if d == "." { name.clone() } else { format!("{d}/{name}") };
+            if crate::pinned::reads(&path) {
+                lines.extend(crate::pinned::print(root, &path));
+                continue;
+            }
             if !stack_file(&name) {
                 continue;
             }
@@ -627,7 +641,9 @@ fn sync_now(ctx: &Ctx, stop: &(dyn Fn() -> bool + Sync)) -> Result<Synced> {
         .packages
         .iter()
         .map(|p| p.dir.clone())
-        .chain(std::iter::once(".".into()))
+        // Every workflow, action and Dockerfile, so that a first pin is seen too (`pinned`).
+        .chain(st.pin_files.iter().map(|f| f.rsplit_once('/').map_or(".", |(d, _)| d).to_string()))
+        .chain([".".into(), WORKFLOWS.into()])
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -1328,5 +1344,25 @@ mod tests {
         for f in ["README.md", "src.rs", "notes.txt", "tsconfig.json"] {
             assert!(!stack_file(f), "{f}");
         }
+    }
+
+    #[test]
+    fn a_changed_workflow_pin_changes_the_print_and_other_files_beside_it_do_not() {
+        let d = tempfile::tempdir().unwrap();
+        let wf = d.path().join(".github/workflows");
+        std::fs::create_dir_all(&wf).unwrap();
+        let pin = |v: &str| std::fs::write(wf.join("a.yml"), format!("jobs: {{a: {{steps: [{{run: npx prettier@{v}}}]}}}}\n")).unwrap();
+        std::fs::write(wf.join("a.yml"), "jobs: {}\n").unwrap();
+        let dirs = [".".to_string(), ".github/workflows".to_string()];
+        let before = stack_print(d.path(), &dirs);
+        std::fs::write(wf.join("notes.txt"), "x").unwrap();
+        assert_eq!(stack_print(d.path(), &dirs), before);
+        std::fs::write(wf.join("a.yml"), "name: other\njobs: {}\n").unwrap();
+        assert_eq!(stack_print(d.path(), &dirs), before, "an edit that pins nothing");
+        pin("3.8.1");
+        let first = stack_print(d.path(), &dirs);
+        assert_ne!(first, before, "a first pin");
+        pin("3.9.0");
+        assert_ne!(stack_print(d.path(), &dirs), first);
     }
 }

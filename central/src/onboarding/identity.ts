@@ -40,6 +40,7 @@ export function packageIdentity(purl: string): string {
   if (purl.startsWith("pkg:cargo/")) return cargoIdentity(purl);
   return npmIdentity(purl);
 }
+/** The client works this out too, for tools it never names to the service (`technology` in local/cli/src/pinned.rs). */
 export function technologyId(purl: string): string {
   const name = packageIdentity(purl);
   return (
