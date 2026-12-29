@@ -159,7 +159,7 @@ fn init_sync_digest_review_decide_run() {
     assert!(out.contains("security: Server actions check the Origin header. [next:csrf, 16.0.3]"), "{out}");
 
     let out = env.ok(&["bump", "next"]);
-    assert!(out.starts_with("[next:csrf] next 16.0.3 · security · benefit: security\n"), "{out}");
+    assert!(out.starts_with("The fenced text below") && out.contains("\n\n[next:csrf] next 16.0.3 · security · benefit: security\n  ```text\n  "), "{out}");
     // The obligations the digest line counts follow the records the bump picks up.
     assert!(out.contains("\n2 obligations in the upgrade review"), "{out}");
 
