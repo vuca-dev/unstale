@@ -46,6 +46,9 @@
 // 15, at least the server's Retry-After), the job is retried after the pause, and the drain waits for it when the pause
 // ends before the deadline. `rate_limited` on the final line counts jobs still paused; they are work left (`drained: false`).
 //
+// Stalls: a minute in which synchronous work held the event loop 30 s or more is printed as a `stall` line naming the
+// functions that held it (stalls.ts); `stalls` on the final line has the longest stall and the drain's summed lag.
+//
 //   npm run drain -- [--minutes 240] [--grace-minutes 10] [--concurrency 4] [--pull-minutes 5] [--taken <file>]
 //                    [--early-minutes 5] [--early-grace-minutes 1]
 //   npm run drain -- ack <file>
@@ -59,6 +62,7 @@ import { writeRoot } from "../pipeline/publish.ts";
 import { sha256, writeAtomic } from "../pipeline/util.ts";
 import { CoverageService } from "./service.ts";
 import { PROGRESS_EVERY_MS, PUBLISH_MS, earlyDue, progressKey, progressOf, progressTicker, type RunState } from "./progress.ts";
+import { watchStalls } from "./stalls.ts";
 import { Taken, type Request } from "./taken.ts";
 
 const gateway = () => {
@@ -164,6 +168,7 @@ async function drain(args: string[]): Promise<void> {
   // latest_client and notice.
   writeRoot(catalogDir());
   const t0 = Date.now();
+  const stalls = watchStalls();
   const pullMs = Math.max(0, Number(values["pull-minutes"] ?? 5) || 0) * 60_000;
   // Jobs at once: the work is mostly waiting on docs sites (scale probe), so more than the server's default of 2.
   // Token-free first passes (advisories ahead of the release history) beside the slots: UNSTALE_ADVISORIES_FIRST at
@@ -228,7 +233,8 @@ async function drain(args: string[]): Promise<void> {
   const statuses = writeStatuses(service);
   const states: Record<string, number> = {};
   for (const j of service.jobs.values()) states[j.state] = (states[j.state] ?? 0) + 1;
-  console.log(JSON.stringify({ wall_s: Math.round((Date.now() - t0) / 1000), pulled: taken.size, taken: accepted, ...result, statuses, states, gateway: gatewayUsage, metrics: service.metrics(), freshness: service.freshness() }));
+  await stalls.stop();
+  console.log(JSON.stringify({ wall_s: Math.round((Date.now() - t0) / 1000), pulled: taken.size, taken: accepted, ...result, statuses, states, gateway: gatewayUsage, metrics: service.metrics(), freshness: service.freshness(), stalls: stalls.stats() }));
 }
 
 /** Tells the gateway what a deployed run took (with the demand it counted), so it stops holding them. */
