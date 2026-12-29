@@ -107,7 +107,8 @@ export function watchStalls(opts: { tickMs?: number; windowMs?: number; minLagMs
     .then(() => post("Profiler.setSamplingInterval", { interval: 10_000 }))
     .then(() => post("Profiler.start"))
     .catch(() => undefined);
-  let last = Date.now();
+  // A monotonic clock: a wall-clock adjustment during a drain is not a stall.
+  let last = performance.now();
   let windowStart = last;
   let windowLag = 0;
   let windowMax = 0;
@@ -117,8 +118,8 @@ export function watchStalls(opts: { tickMs?: number; windowMs?: number; minLagMs
   let rotating = false;
   // Ends the window: prints its profile when it ran late, then starts the next.
   const rotate = (restart: boolean) => {
-    const [ms, late, longest] = [Date.now() - windowStart, windowLag, windowMax];
-    windowStart = Date.now();
+    const [ms, late, longest] = [performance.now() - windowStart, windowLag, windowMax];
+    windowStart = performance.now();
     windowLag = windowMax = 0;
     rotating = true;
     profiling = profiling
@@ -133,7 +134,7 @@ export function watchStalls(opts: { tickMs?: number; windowMs?: number; minLagMs
       .finally(() => (rotating = false));
   };
   const tick = () => {
-    const now = Date.now();
+    const now = performance.now();
     const late = Math.max(0, now - last - tickMs);
     last = now;
     windowLag += late;
