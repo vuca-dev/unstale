@@ -1301,7 +1301,6 @@ export class CoverageService {
     const releases = t.repo
       ? await fetchReleases(tech, job.change_detected ? { refresh: true } : {})
       : { notes: [], checked: now(), stats: { requests: 0, newReleases: 0 } };
-    stage("releases");
     if (t.repo) job.release_checked = releases.checked;
     job.refresh_checked = now();
     this.persist(job);
@@ -1324,6 +1323,8 @@ export class CoverageService {
       if (corrected || eventsChanged(tech.id))
         publishTechnology(loadStore(tech.id), releases.checked, catalogDir());
     });
+    // The releases step ends once their notes are recorded: a lock or write failure above is the releases step's.
+    stage("releases");
     // Central makes no model calls: release notes, docs changes and upgrade guides are published as change events, and
     // a client's own steps read them. The records already in the store stay published and are kept up to date by
     // deterministic steps only.

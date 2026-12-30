@@ -113,6 +113,30 @@ test("a failed slice names the step it failed in, so a plain Error says where it
   expect(sliceFailures(log)).toEqual([{ event: "slice_failed", job: "pkg:npm/released", kind: "new", failures: 1, error: "Error", step: "releases" }]);
 });
 
+test("a failure recording the release notes is the releases step's, not the next one's", async () => {
+  const fetching = await import("../src/pipeline/fetch.ts");
+  const quality = await import("../src/onboarding/source-quality.ts");
+  vi.spyOn(discovery, "discoverTechnology").mockImplementation(async (purl) => ({
+    discovery_version: discovery.DISCOVERY_VERSION,
+    purl,
+    id: discovery.technologyId(purl),
+    name: discovery.packageIdentity(purl),
+    latest: "1.0.0",
+    repo: "example/released",
+    tag: "^v?(\\d+\\.\\d+\\.\\d+)$",
+    components: [purl],
+  }));
+  vi.spyOn(fetching, "fetchReleases").mockResolvedValue({ notes: [], checked: new Date().toISOString(), stats: { requests: 0, newReleases: 0 } });
+  vi.spyOn(quality, "reconcileSources").mockImplementation(() => {
+    throw new Error("store unwritable: /store/released/events.json");
+  });
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const service = new CoverageService(1, { limits: limits(), admission: async () => ({ admit: true, why: "test" }) }).hold();
+  service.enqueue([{ purl: "pkg:npm/released", demand: 1 }]);
+  await service.drain(Date.now() + 60_000, 5_000, 10);
+  expect(sliceFailures(log)).toEqual([{ event: "slice_failed", job: "pkg:npm/released", kind: "new", failures: 1, error: "Error", step: "releases" }]);
+});
+
 test("an error's class is bounded: a status, a failure kind or a type name, never its message", () => {
   expect(failureClass(new FetchFailure("blocked_url", "x.example resolves to blocked address 10.0.0.1"))).toBe("blocked_url");
   expect(failureClass(new FetchFailure("http_status", "https://x.example/a: HTTP 503", 503))).toBe("HTTP 503");
