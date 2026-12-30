@@ -42,6 +42,7 @@ const codePunct = (s: string) => unlink(s).replace(/[^{}[\]()<>=/\\|&$@]/g, "");
  */
 function referencesOnly(rem: string, add: string): boolean {
   const parts = wordDiff(rem, add);
+  if (!parts) return false;
   let r = 0;
   let a = 0;
   for (const p of parts) {
@@ -69,9 +70,11 @@ export function editKind(c: Pick<SectionChange, "hunks">): EditKind {
   if (flat(unlink(add)) === flat(unlink(rem))) return "link";
   if (flat(add).replace(/\d+/g, "#") === flat(rem).replace(/\d+/g, "#") && versions(add) === versions(rem) && referencesOnly(unlink(rem), unlink(add))) return "renumber";
   // The words that changed, from a word diff (not a bag of words: a moved word is not a change).
+  const parts = wordDiff(flat(unlink(rem)), flat(unlink(add)));
+  if (!parts) return "substantive"; // past WORD_EDIT_MAX: far more than a typo or a rewording
   const gone: string[] = [];
   const came: string[] = [];
-  for (const p of wordDiff(flat(unlink(rem)), flat(unlink(add)))) {
+  for (const p of parts) {
     if (p.removed) gone.push(...p.value.split(/\s+/).filter(Boolean));
     else if (p.added) came.push(...p.value.split(/\s+/).filter(Boolean));
   }

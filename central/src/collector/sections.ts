@@ -187,8 +187,20 @@ function blockHunks(before: string[], after: string[]): { text: string; added: n
  * own word split knows only Latin letters and diffs Cyrillic letter by letter.
  */
 const TOKEN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}_\p{M}]+|\s+|./gsu;
-export function wordDiff(a: string, b: string): Array<{ value: string; added?: boolean; removed?: boolean }> {
-  return diffArrays(a.match(TOKEN) ?? [], b.match(TOKEN) ?? []).map((p) => ({ value: p.value.join(""), ...(p.added ? { added: true } : {}), ...(p.removed ? { removed: true } : {}) }));
+/**
+ * The most words (tokens) a word diff adds and removes before it gives up. The diff's time grows with the text's length
+ * times the edits: a rewritten 2,000-line reference section (28,000 tokens a side) took 52 s unbounded, and as it runs
+ * synchronously a larger page holds the whole drain, not only its docs slice; bounded here it gives up in 0.3 s. A run
+ * that needs this many edits keeps its "-" and "+" lines, as a mostly new run does.
+ */
+export const WORD_EDIT_MAX = 2000;
+/** The word diff, or undefined past WORD_EDIT_MAX edits. */
+export function wordDiff(a: string, b: string): Array<{ value: string; added?: boolean; removed?: boolean }> | undefined {
+  return diffArrays(a.match(TOKEN) ?? [], b.match(TOKEN) ?? [], { maxEditLength: WORD_EDIT_MAX })?.map((p) => ({
+    value: p.value.join(""),
+    ...(p.added ? { added: true } : {}),
+    ...(p.removed ? { removed: true } : {}),
+  }));
 }
 
 /**
@@ -215,6 +227,10 @@ export function markWords(hunks: string, minShared = 0.5): string {
     const r = rem.join("\n");
     const a = add.join("\n");
     const parts = wordDiff(r, a);
+    if (!parts) {
+      out.push(...rem.map((l) => "-" + l), ...add.map((l) => "+" + l));
+      continue;
+    }
     const shared = parts.filter((p) => !p.added && !p.removed).reduce((n, p) => n + p.value.replace(/\s+/g, "").length, 0);
     const size = Math.max(1, r.replace(/\s+/g, "").length, a.replace(/\s+/g, "").length);
     if (shared / size < minShared) {

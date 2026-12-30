@@ -378,7 +378,7 @@ export class CoverageService {
     const at = Date.now() + STOPPED_RETRY_MS;
     job.retry_at = new Date(at).toISOString();
     const why = `"${stage}" did not finish in ${Math.round(ms / 60_000)} minutes over ${cycles} cycles; retried after ${clock(at)} UTC`;
-    sliceFailed(job, first ?? this.tier(job) === 1, !!refresh, "stopped");
+    sliceFailed(job, first ?? this.tier(job) === 1, !!refresh, "stopped", stage);
     if (refresh) this.save(job, "monitoring", `${job.records} verified records; refresh stopped: ${why}`);
     else this.save(job, "failed", `Stopped: ${why}`);
     this.stopped++;
@@ -1626,9 +1626,12 @@ function blankTally(): DrainMetrics["slices"] {
 }
 /** A failed or stopped slice on the drain's log, beside its count in `slices`, so the run's log says what failed
  * without the saved state (run 40562343126 counted 46 failed new slices, none explained). The log is public: the job
- * is named by `logName` and the error by its class only; the full reason stays in the job's status. */
-function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string) {
-  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error }));
+ * is named by `logName` and the error by its class only; the full reason stays in the job's status. A stopped slice
+ * names the stage it was in, by its leading words only ("Monitoring official docs", not its page counts), so the log
+ * says which stage holds slices past their limit. */
+function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string, stage?: string) {
+  const at = stage && /^[A-Za-z ]+/.exec(stage)?.[0].trim().slice(0, 60);
+  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error, ...(at ? { stage: at } : {}) }));
 }
 /** An error's class from a bounded set (`HTTP 500`, `timeout`, `blocked_url`, an error type's name): never its message,
  * which can carry hosts, redirect targets or addresses. A status in a message is read as `rateLimit` reads 429. */

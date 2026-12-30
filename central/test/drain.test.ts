@@ -300,7 +300,7 @@ test("a slice killed with its cycle keeps its work time; past the limit it is st
     job.state = "partial";
     job.stage = "Checking security advisories";
     job.interrupted.ms = SLICE_LIMIT_MS;
-    job.interrupted.stage = "Checking security advisories";
+    job.interrupted.stage = purl === "pkg:npm/new" ? "Monitoring official docs: 12/40 pages" : "Checking security advisories";
     job.interrupted.cycles = 2;
     // Admitted meanwhile: the new technology's stopped slice is still logged in the line it started in.
     if (purl === "pkg:npm/new") job.admitted = "t";
@@ -309,8 +309,8 @@ test("a slice killed with its cycle keeps its work time; past the limit it is st
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   const third = new CoverageService(2, { limits: limits() }).hold();
   expect(sliceFailures(log).sort((a, b) => a.job.localeCompare(b.job))).toEqual([
-    { event: "slice_failed", job: "pkg:npm/new", kind: "new", failures: 1, error: "stopped" },
-    { event: "slice_failed", job: "pkg:npm/refresh", kind: "refresh", failures: 1, error: "stopped" },
+    { event: "slice_failed", job: "pkg:npm/new", kind: "new", failures: 1, error: "stopped", stage: "Monitoring official docs" },
+    { event: "slice_failed", job: "pkg:npm/refresh", kind: "refresh", failures: 1, error: "stopped", stage: "Checking security advisories" },
   ]);
   const stopped = /"Checking security advisories" did not finish in 40 minutes over 2 cycles; retried after /;
   expect(third.jobs.get("pkg:npm/refresh")).toMatchObject({ state: "monitoring", failures: 1, stage: expect.stringMatching(stopped) });
