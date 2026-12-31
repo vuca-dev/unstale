@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { allAdded, markWords, sectionDiff, sections } from "../src/collector/sections.ts";
+import { allAdded, markWords, sectionDiff, sections, WORD_EDIT_MAX, wordDiff } from "../src/collector/sections.ts";
 import { env, versioned } from "./helpers.ts";
 
 const doc = (...parts: string[]) => parts.join("\n") + "\n";
@@ -101,5 +101,20 @@ describe("block context and word marks", () => {
     // Words in any script: a Cyrillic word changes as a word, not letter by letter; Han characters one at a time.
     expect(markWords("-Вы можете использовать ловушку useSWRConfig для конфигураций\n+Вы можете использовать хук useSWRConfig для конфигураций")).toBe("~Вы можете использовать [-ловушку-]{+хук+} useSWRConfig для конфигураций");
     expect(markWords("-使用默认数据的预渲染模式\n+使用默认数据的服务端渲染模式")).toBe("~使用默认数据的[-预-]{+服务端+}渲染模式");
+  });
+
+  test("word marks: a run needing more than WORD_EDIT_MAX word edits keeps - and + without diffing to the end", () => {
+    const run = (n: number) => {
+      const old = Array.from({ length: n }, (_, i) => `- \`icon-${i}\` draws shape ${i} at any size`);
+      return [...old.map((l) => "-" + l), ...old.map((l) => `+${l} new`)].join("\n");
+    };
+    // Each line gains one word and a space: 500 lines are 1,000 edits, 1,500 lines 3,000.
+    expect(markWords(run(500)).split("\n").every((l) => l.startsWith("~"))).toBe(true);
+    const big = run(1500);
+    const started = performance.now();
+    expect(markWords(big)).toBe(big);
+    expect(wordDiff(big, big.replace(/ new/g, " old"))).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(1500 * 2).toBeGreaterThan(WORD_EDIT_MAX);
   });
 });

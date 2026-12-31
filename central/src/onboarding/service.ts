@@ -378,7 +378,7 @@ export class CoverageService {
     const at = Date.now() + STOPPED_RETRY_MS;
     job.retry_at = new Date(at).toISOString();
     const why = `"${stage}" did not finish in ${Math.round(ms / 60_000)} minutes over ${cycles} cycles; retried after ${clock(at)} UTC`;
-    sliceFailed(job, first ?? this.tier(job) === 1, !!refresh, "stopped");
+    sliceFailed(job, first ?? this.tier(job) === 1, !!refresh, "stopped", { stage });
     if (refresh) this.save(job, "monitoring", `${job.records} verified records; refresh stopped: ${why}`);
     else this.save(job, "failed", `Stopped: ${why}`);
     this.stopped++;
@@ -1056,7 +1056,7 @@ export class CoverageService {
           Date.now() +
             Math.min(6 * 3600000, 60000 * 2 ** Math.min(job.failures - 1, 8)),
         ).toISOString();
-        sliceFailed(job, isNew, refresh, failureClass(error), this.slices.get(job.purl)?.step);
+        sliceFailed(job, isNew, refresh, failureClass(error), { step: this.slices.get(job.purl)?.step });
         if (refresh) this.save(job, "monitoring", `${job.records} verified records; refresh failed (${why}), retried after ${clock(Date.parse(job.retry_at))} UTC`);
         else this.save(job, "failed", why);
       })
@@ -1637,9 +1637,11 @@ type Step = (typeof STEPS)[number];
  * without the saved state (run 40562343126 counted 46 failed new slices, none explained). The log is public: the job
  * is named by `logName` and the error by its class only; the full reason stays in the job's status. A failed slice
  * names the step it failed in: most errors are a plain `Error` (7191 of the 7319 failures of run 52003287795), so the
- * class alone does not say where. */
-function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string, step?: Step) {
-  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error, step }));
+ * class alone does not say where. A stopped slice names the stage it was in, by its leading words only ("Monitoring
+ * official docs", not its page counts), so the log says which stage holds slices past their limit. */
+function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string, at: { step?: Step | undefined; stage?: string }) {
+  const stage = at.stage && /^[A-Za-z ]+/.exec(at.stage)?.[0].trim().slice(0, 60);
+  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error, step: at.step, ...(stage ? { stage } : {}) }));
 }
 /** An error's class from a bounded set (`HTTP 500`, `timeout`, `blocked_url`, an error type's name): never its message,
  * which can carry hosts, redirect targets or addresses. A status in a message is read as `rateLimit` reads 429. */

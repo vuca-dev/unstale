@@ -270,6 +270,10 @@ describe("edit kinds", () => {
     expect(k("<span>hello</span><em>world</em>", '<span>hello</span>{" "}<em>world</em>')).toBe("substantive");
     expect(editKind({ hunks: "+<AppOnly>\n ## React 19.2\n+</AppOnly>" })).toBe("format");
   });
+  test("a change past the word diff's bound is substantive, never dropped as a rewording", () => {
+    expect(k("the quick brown fox jumps over the lazy dog ".repeat(400), "a slow red cat walks under a busy log ".repeat(400))).toBe("substantive");
+    expect(k("the quick brown fox jumps over the lazy dog ".repeat(4), "a slow red cat walks under a busy log ".repeat(4))).toBe("reword");
+  });
 });
 
 describe("render", () => {
