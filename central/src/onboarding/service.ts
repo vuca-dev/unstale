@@ -241,7 +241,7 @@ export class CoverageService {
   private runningNew = new Set<string>();
   /** Running slices: when each started, whether it is a refresh, and whether it started as a new technology's (for the
    * jobs a drain's end interrupts). */
-  private slices = new Map<string, { at: number; refresh: boolean; first: boolean; oldest?: boolean; check?: boolean }>();
+  private slices = new Map<string, { at: number; refresh: boolean; first: boolean; oldest?: boolean; check?: boolean; step: Step }>();
   /** Running slices resumed after an interruption: they never hold the slots kept for new technologies. */
   private runningCarried = new Set<string>();
   /** Interrupted slices stopped when this process loaded the jobs (stopSlice). */
@@ -1009,7 +1009,7 @@ export class CoverageService {
     this.lineStarts[isNew ? "new" : "admitted"]++;
     if (isNew) this.runningNew.add(job.purl);
     if (job.interrupted) this.runningCarried.add(job.purl);
-    this.slices.set(job.purl, { at: Date.now(), refresh, first: isNew, oldest, check });
+    this.slices.set(job.purl, { at: Date.now(), refresh, first: isNew, oldest, check, step: STEPS[0] });
     this.launched++;
     const kindName = isNew ? "new" : refresh ? "refresh" : "other";
     const kind = this.tally[kindName];
@@ -1056,7 +1056,7 @@ export class CoverageService {
           Date.now() +
             Math.min(6 * 3600000, 60000 * 2 ** Math.min(job.failures - 1, 8)),
         ).toISOString();
-        sliceFailed(job, isNew, refresh, failureClass(error));
+        sliceFailed(job, isNew, refresh, failureClass(error), this.slices.get(job.purl)?.step);
         if (refresh) this.save(job, "monitoring", `${job.records} verified records; refresh failed (${why}), retried after ${clock(Date.parse(job.retry_at))} UTC`);
         else this.save(job, "failed", why);
       })
@@ -1283,9 +1283,15 @@ export class CoverageService {
     const refresh = job.state === "monitoring";
     const timings: Record<string, number> = {};
     let at = Date.now();
-    const stage = (name: string) => { timings[name] = Date.now() - at; at = Date.now(); };
+    const slice = this.slices.get(job.purl);
+    // A step's time, on `coverage_stages`; the slice moves to the next step, the one a failure is logged in.
+    const stage = (name: Step) => {
+      timings[`${name}_ms`] = Date.now() - at;
+      at = Date.now();
+      if (slice) slice.step = STEPS[STEPS.indexOf(name) + 1]!;
+    };
     const t = await this.identify(job, refresh);
-    stage("identity_ms");
+    stage("identity");
     if (!t) return;
     job.registry_version = t.latest;
     // The first pass's place in the line is over: from here the job is worked as any admitted one.
@@ -1295,7 +1301,6 @@ export class CoverageService {
     const releases = t.repo
       ? await fetchReleases(tech, job.change_detected ? { refresh: true } : {})
       : { notes: [], checked: now(), stats: { requests: 0, newReleases: 0 } };
-    stage("releases_ms");
     if (t.repo) job.release_checked = releases.checked;
     job.refresh_checked = now();
     this.persist(job);
@@ -1318,6 +1323,8 @@ export class CoverageService {
       if (corrected || eventsChanged(tech.id))
         publishTechnology(loadStore(tech.id), releases.checked, catalogDir());
     });
+    // The releases step ends once their notes are recorded: a lock or write failure above is the releases step's.
+    stage("releases");
     // Central makes no model calls: release notes, docs changes and upgrade guides are published as change events, and
     // a client's own steps read them. The records already in the store stay published and are kept up to date by
     // deterministic steps only.
@@ -1358,7 +1365,7 @@ export class CoverageService {
       job.records = Object.values(store.records).filter((r) => r.status === "active").length;
       publishTechnology(store, releases.checked, catalogDir());
     });
-    stage("advisories_ms");
+    stage("advisories");
     // The docs module: the daily pass over the technology's official docs (no model call), then the changes that name
     // their version, recorded as change events. A first pass is a baseline.
     this.save(job, "partial", "Checking the official documentation");
@@ -1388,7 +1395,7 @@ export class CoverageService {
     // Not due: another worker (the pipeline, for a catalog technology) checked them less than a day ago.
     job.docs_checked = lastPass(tech.id) ?? now();
     await recordPlanned(tech);
-    stage("docs_ms");
+    stage("docs");
     // Upgrade guides (the current and previous major's, as the docs pass found them), recorded as change events: a
     // removal stated only in a migration guide (MUI v9) is in no release body.
     try {
@@ -1397,8 +1404,7 @@ export class CoverageService {
     } catch (e) {
       console.error(`coverage: ${logName(job)}: upgrade guides unreadable (${logError(job, e)}); release notes and docs only`);
     }
-    stage("guides_ms");
-    const slice = this.slices.get(job.purl);
+    stage("guides");
     console.error(JSON.stringify({ event: "coverage_stages", technology: tech.id, refresh: refresh || !!job.monitored,
       check: !!slice?.check, kept_slot: !!slice?.oldest, ...timings, docs_pass: pass?.reason ?? null, docs_pages: pass?.checked ?? 0, docs_left: pass?.left ?? 0, release_requests: releases.stats.requests, new_releases: releases.stats.newReleases,
       detection_to_refresh_s: job.change_detected ? Math.round((Date.now() - Date.parse(job.change_detected)) / 1000) : null }));
@@ -1624,11 +1630,16 @@ const blankSlice = (): SliceTally => ({ started: 0, finished: 0, yielded: 0, fai
 function blankTally(): DrainMetrics["slices"] {
   return { new: blankSlice(), refresh: blankSlice(), other: blankSlice() };
 }
+/** A slice's steps, in the order `work` takes them: the first five are timed on `coverage_stages` (`identity_ms`...). */
+const STEPS = ["identity", "releases", "advisories", "docs", "guides", "publish"] as const;
+type Step = (typeof STEPS)[number];
 /** A failed or stopped slice on the drain's log, beside its count in `slices`, so the run's log says what failed
  * without the saved state (run 40562343126 counted 46 failed new slices, none explained). The log is public: the job
- * is named by `logName` and the error by its class only; the full reason stays in the job's status. */
-function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string) {
-  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error }));
+ * is named by `logName` and the error by its class only; the full reason stays in the job's status. A failed slice
+ * names the step it failed in: most errors are a plain `Error` (7191 of the 7319 failures of run 52003287795), so the
+ * class alone does not say where. */
+function sliceFailed(job: Job, isNew: boolean, refresh: boolean, error: string, step?: Step) {
+  console.error(JSON.stringify({ event: "slice_failed", job: logName(job), kind: isNew ? "new" : refresh ? "refresh" : "other", failures: job.failures, error, step }));
 }
 /** An error's class from a bounded set (`HTTP 500`, `timeout`, `blocked_url`, an error type's name): never its message,
  * which can carry hosts, redirect targets or addresses. A status in a message is read as `rateLimit` reads 429. */
