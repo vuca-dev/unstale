@@ -1131,6 +1131,7 @@ fn cmd_bump(ctx: &Ctx, pkg: &str) -> Result<u8> {
     let found: Vec<String> = techs.iter().filter_map(|t| review::bump_lines(&out, t, &leads)).flatten().collect();
     match (!found.is_empty()).then_some(found) {
         Some(lines) => {
+            println!("{}\n", review::BUMP_NOTE);
             for l in lines {
                 println!("{l}");
             }
